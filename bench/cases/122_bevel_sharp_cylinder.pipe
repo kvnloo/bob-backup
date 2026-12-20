@@ -1,0 +1,4 @@
+# handmade case: bevel_sharp_cylinder; bevel(sharp) and bevel(all) on a smooth-sided z prism use the rim rules (Sculta volume 2.872 on this 24-sided cylinder)
+# check: all *
+p = cyl(1, 1, segs=24) | bevel(sharp, 0.2)
+q = cyl(1, 1, segs=24) | bevel(all, 0.2)
