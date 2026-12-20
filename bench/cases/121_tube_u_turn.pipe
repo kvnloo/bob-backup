@@ -1,3 +1,5 @@
-# handmade case: tube_u_turn; a square U-turn tube keeps its frame instead of collapsing when the projected axis is near-parallel to the next tangent (Sculta volume 0.0225 in all axis orientations)
+# handmade case: tube_u_turn; tube frames stay aligned through mitred corners and near-parallel tangents (Sculta volume 0.0225 in all axis orientations)
 # check: all *
 p = tube([(0,0,0),(0,0,1),(0,1,1),(0,1,0)], r=0.05)
+a = tube([(0,0,0),(0,0,1),(0,1,1),(0.01414,1,0)], r=0.05, segs=12)
+b = tube([(0,0,0),(0,0,1),(0,1,1),(0.01415,1,0)], r=0.05, segs=12)

@@ -1066,13 +1066,14 @@ pub fn sweep(path_in: &Vec<V3>, prof: &Vec<(Real, Real)>, scale: &Vec<Real>, twi
         let c = fmax(t.dot(d_in), rl(0.25));
         let bend = d_out.sub(d_in);
         let k = if bend.len() > rl(1e-9) { bend.norm() } else { V3::zero() };
-        // Parallel transport of the frame: turned with the path for sweeps, projected for tubes.
-        // A projection that nearly collapses onto the new tangent is replaced by the turn.
+        // Parallel transport of the frame: turned with the path for sweeps, and for tubes turned
+        // through the incoming leg so the frame stays aligned through mitred corners.
         let u = if up && i > 0 {
             turn(prev_u, prev_t, t)
+        } else if i > 0 {
+            turn(turn(prev_u, prev_t, d_in), d_in, t)
         } else {
-            let proj = prev_u.sub(t.mul(prev_u.dot(t)));
-            if i > 0 && proj.len() <= rl(1e-2) { turn(prev_u, prev_t, t) } else { proj.norm() }
+            prev_u.sub(t.mul(prev_u.dot(t))).norm()
         };
         prev_t = t;
         let w = t.cross(u);
