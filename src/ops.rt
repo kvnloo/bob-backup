@@ -210,9 +210,9 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> Mesh {
         "outer_rim" | "rims" | "rim" | "all" => (true, true),
         _ => (false, false),
     };
-    // sharp/all on a smooth-sided z prism (a cylinder) selects only its cap rims.
+    // sharp/all on a smooth-sided convex z prism (a cylinder) selects only its cap rims.
     let mut rims_only = false;
-    if (sel == "sharp" || sel == "all") && flat_prism && !es.is_empty() {
+    if (sel == "sharp" || sel == "all") && flat_prism && !es.is_empty() && is_convex_solid(m) {
         let mut only = true;
         let mut t_any = false;
         let mut b_any = false;
