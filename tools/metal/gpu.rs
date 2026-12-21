@@ -41,6 +41,100 @@ struct Config {
     image: U4,
     pos_low: F4,
     origin: F4,
+    ground: Ground,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Ground {
+    projection: F4,
+    phase: F4,
+    rings: F4,
+    ripple: [F4; 4],
+    boards: [[F4; 2]; 1],
+    pattern: [[F4; 2]; 9],
+    wear: [[F4; 2]; 7],
+    rough: [[F4; 2]; 5],
+}
+
+// Keep integer lattice coordinates separate from sub-cell offsets. Bob scales
+// the lookup by 2.03 each octave, so each needs its own world-space offset.
+fn lattice(out: &mut [[F4; 2]], mut p: V3) {
+    for pair in out {
+        let axis = |x: Real| x.get().round().clamp(-4.6e18, 4.6e18) as f32;
+        let cell = [axis(p.x), axis(p.y), axis(p.z), 0.0];
+        let base = super::vf(cell[0] as f64, cell[1] as f64, cell[2] as f64);
+        *pair = [cell, xyz(p.sub(base), 0.0)];
+        p = p.mul(Real(2.03));
+    }
+}
+
+#[test]
+fn lattice_keeps_subcell_offsets_across_octaves() {
+    let mut layers = [[[0.0; 4]; 2]; 3];
+    let mut x = -16_777_217.25;
+    lattice(&mut layers, super::vf(x, 0.0, 0.0));
+    for [cell, offset] in layers {
+        assert_eq!(cell[0].fract(), 0.0);
+        assert!((f64::from(cell[0]) + f64::from(offset[0]) - x).abs() < 1e-6);
+        x *= 2.03;
+    }
+}
+
+impl Ground {
+    fn prepare(&mut self, m: &Material, anchor: V3) {
+        use super::{vf, SH_ALPINE, SH_BRICK, SH_MARBLE, SH_NOISE, SH_RIPPLE, SH_VORONOI, SH_WAVE, SH_WOOD};
+        let q = anchor.mul(m.shader_scale);
+        let phase = |v: Real| (v.get() % 2.0) as f32;
+        self.phase = [phase(q.x), phase(q.y), phase(q.z), 1.0];
+        let a = &mut self.pattern;
+        match m.sk {
+            SH_NOISE | SH_ALPINE => {
+                lattice(&mut a[..5], q);
+                if m.sk == SH_ALPINE { lattice(&mut a[5..8], q.mul(Real(5.0))); }
+            }
+            SH_VORONOI => lattice(&mut a[..1], q),
+            SH_RIPPLE => {
+                lattice(&mut a[..4], q);
+                let mut frequency = 1.0_f64;
+                for [cell, offset] in &mut a[..4] {
+                    cell[3] = frequency as f32;
+                    offset[3] = (frequency - f64::from(cell[3])) as f32;
+                    frequency *= 2.03;
+                }
+            }
+            SH_BRICK => lattice(&mut a[..3], q.mul(Real(3.0))),
+            SH_WAVE => {
+                self.phase[0] = (q.x.get() % std::f64::consts::PI) as f32;
+                lattice(&mut a[..3], q.mul(Real(0.5)));
+            }
+            SH_MARBLE => {
+                self.phase[0] = ((q.x.get() * 0.6 + q.z.get() * 0.4) % std::f64::consts::PI) as f32;
+                lattice(&mut a[..6], q.mul(Real(0.8)));
+                lattice(&mut a[6..], q.mul(Real(3.0)));
+            }
+            SH_WOOD => {
+                let w = m.snow.get();
+                if w > 0.0 {
+                    lattice(&mut self.boards, vf(anchor.x.get() / (7.0 * w), anchor.y.get() / w, 0.0));
+                }
+                let (y, z) = (q.y.get(), q.z.get() * 1.6);
+                let r = y.hypot(z);
+                self.rings = [y as f32, z as f32, r as f32, ((r * 3.0).fract() / 3.0) as f32];
+                lattice(&mut a[..4], q.hadamard(vf(0.15, 0.8, 0.8)));
+                lattice(&mut a[4..6], q.mul(Real(0.6)));
+                lattice(&mut a[6..], q.hadamard(vf(0.4, 12.0, 12.0)));
+            }
+            _ => {}
+        }
+        if m.fx.y.get() > 0.0 {
+            lattice(&mut self.wear[..4], anchor.mul(Real(25.0)));
+            lattice(&mut self.wear[4..], super::turn(anchor).mul(Real(250.0)));
+        }
+        if m.rough_var.get() > 0.0 {
+            lattice(&mut self.rough, super::turn(anchor).mul(Real(30.0)));
+        }
+    }
 }
 
 #[repr(C)]
@@ -83,7 +177,7 @@ struct Timings {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Config>() == 18 * 16);
+    assert!(std::mem::size_of::<Config>() == 69 * 16);
     assert!(std::mem::size_of::<RawMat>() == 15 * 16);
     assert!(std::mem::size_of::<ImageInfo>() == 32);
     assert!(std::mem::size_of::<Emitter>() == 16);
@@ -413,6 +507,48 @@ pub(super) fn render(
             pixels.extend(img.px.iter().map(|&p| xyz(p, 0.0)));
         }
     }
+    let mut ground = Ground::default();
+    let mut anchor = origin;
+    if let Some((z, id)) = ctx.ground {
+        let m = &ctx.mats[id];
+        let extent = cam.pos.x.get().abs().max(cam.pos.y.get().abs()).max(floor.abs());
+        // Rebase when float spacing can exceed the pattern's cell boundary bias.
+        if extent * m.shader_scale.get().abs().max(1.0) * f32::EPSILON as f64 > 1.234e-4
+            && (m.sk != 0 || m.ti != [0; 3] || m.fx.y.get() > 0.0 || m.rough_var.get() > 0.0) {
+            anchor = V3 { x: cam.pos.x, y: cam.pos.y, z };
+            let height = z - cam.pos.z;
+            ground.projection[2] = height.to_f32();
+            // Project the centre ray before rounding for long, narrow views.
+            if !cam.ortho && cam.aperture.get() == 0.0 && cam.fwd.z.get().abs() > 2.0 * cam.tan_half.get() {
+                let shift = cam.fwd.mul(Real(height.get() / cam.fwd.z.get()));
+                anchor.x = anchor.x + shift.x;
+                anchor.y = anchor.y + shift.y;
+                ground.projection = [shift.x.to_f32(), shift.y.to_f32(), height.to_f32(), cam.fwd.z.to_f32()];
+            }
+            ground.prepare(m, anchor);
+            if m.sk == super::SH_RIPPLE {
+                // Split the 24-bit significand between screen position and camera steps.
+                let bits = 12_u32.saturating_sub(w.max(h).max(1).ilog2()).max(1);
+                let grid = (1 << bits) as f32;
+                let subpixel = Real(ctx.pix.get() / f64::from(grid));
+                // Undo aperture rounding in the lens offset before projecting it.
+                let inv = if aperture > 0.0 { cam.aperture.get() / f64::from(aperture) / cam.focus.get() } else { 0.0 };
+                // Include the forward component of Bob's fallback right axis near vertical.
+                let tilt = cam.right.dot(cam.fwd).get() * subpixel.get() * inv;
+                ground.phase = [inv as f32, (inv - inv as f32 as f64) as f32, tilt as f32, bits as f32];
+                let span = 1.0 + ctx.pix.get() * w as f64 + 2.0 * cam.tan_half.get();
+                let step = (span.log2().ceil() - 23.0).exp2();
+                let split = |v: V3| {
+                    let x = (v.x.get() / step).round() * step;
+                    let y = (v.y.get() / step).round() * step;
+                    [x as f32, y as f32, (v.x.get() - x) as f32, (v.y.get() - y) as f32]
+                };
+                let radius2 = (f64::from(aperture) * 0.5).powi(2);
+                let scales = [grid, 1.0 / (4294967296.0 * grid), radius2 as f32, (radius2 - radius2 as f32 as f64) as f32];
+                ground.ripple = [split(cam.right.mul(subpixel)), split(cam.up.mul(subpixel)), split(cam.fwd), scales];
+            }
+        }
+    }
     // Keep only fractional tile offsets before converting to float. The same
     // image can have different scales on different parts.
     let mut images = Vec::new();
@@ -423,7 +559,7 @@ pub(super) fn render(
         } else {
             let (anchor, axes) = match bounds.get(materials.len()) {
                 Some(&(lo, hi)) => photo_origin(origin, tex.0, hi.sub(lo)),
-                None => (origin, 0), // analytic ground
+                None => (anchor, 0),
             };
             (anchor.mul(Real(m.tscale.get().recip())), axes)
         };
@@ -459,6 +595,12 @@ pub(super) fn render(
         ((z - origin.z).to_f32(), id as u32, ctx.opaque[id])
     });
     let pos = cam.pos.sub(origin);
+    let mut pos_low = low(pos);
+    let slope = cam.up.z.get() * cam.tan_half.get();
+    let horizon = if slope > 0.0 && cam.fwd.z.get().abs() <= slope {
+        (1.0 + cam.fwd.z.get() / slope) * (h as f64 * 0.5)
+    } else { -1.0 };
+    pos_low[3] = f32::from_bits((horizon.fract() * 4294967296.0).round() as u32);
     let cfg = Config {
         camera: [
             xyz(pos, cam.tan_half.to_f32()),
@@ -480,8 +622,9 @@ pub(super) fn render(
             [rotation, indirect.x.to_f32(), indirect.y.to_f32(), indirect.z.to_f32()],
         ],
         image: hdri,
-        pos_low: low(pos),
-        origin: xyz(origin, 0.0),
+        pos_low,
+        origin: xyz(origin, horizon.floor() as f32),
+        ground,
     };
     let buffers = [
         blob(slice::from_ref(&cfg)),

@@ -28,7 +28,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     if (raw.pattern.x == SH_WINDOWS || (raw.pattern.x != 0.0f && raw.emission.w > 0.0f)) {
         float3 n = ng;
         float3 local = (v[0].xyz - raw.tex.xyz) + offset;
-        le = eval_material(raw, v[0].xyz + offset, local, n, ng, 0.0f, sc.info, sc.pixels).emit;
+        le = eval_material(raw, v[0].xyz + offset, local, local, n, float4(ng.xy,0,1e-9f), 0.0f, sc.info, sc.pixels).emit;
         if (all(le == 0.0f)) return {};
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
@@ -113,7 +113,7 @@ struct Branch {
 // Keep the path loop out of the sample loop. With both inlined on an M5 Max,
 // accumulated guide normals varied between repeated runs of the same scene.
 // The repeatability test covers the final filtered image.
-__attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, float3 d,
+__attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, float3 d, float3 cameraDelta, uint4 screen, uint disk,
                          thread Rng &rng, thread float3 &albedo, thread float3 &normal) {
     constant Config &cfg = *sc.cfg;
     float3 L = 0.0f, beta = 1.0f, tint = 1.0f, extinction = 0.0f;
@@ -206,7 +206,28 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                     if (abs(slope) > 1e-5f) local += d * (residual / slope);
                 }
             }
-            Mat m = eval_material(raw, point, local, n, d, fp, sc.info, sc.pixels);
+            float3 pattern = local;
+            float4 view = float4(d.xy, 0, 1e-9f);
+            constant Ground *ground = nullptr;
+            if (s.tri == 0xffffffffu && cfg.ground.phase.w != 0.0f) {
+                ground = &cfg.ground;
+                float4 proj = cfg.ground.projection;
+                if (bounce != 0 || passes != 0) {
+                    pattern = float3(fma(d.xy, float2(dist), (o.xy - cfg.pos.xy) - proj.xy), 0);
+                } else if (proj.w != 0.0f) {
+                    // Subtract the centre ray analytically before projecting the pixel.
+                    float3 v = cameraDelta * cfg.pos.w;
+                    float2 shift = v.xy - cfg.forward.xy * (v.z / proj.w);
+                    pattern = float3(shift * (proj.z / (proj.w + v.z)), 0);
+                } else {
+                    float3 lens = cfg.forward.w > 0.0f || cfg.right.w > 0.0f ? cameraDelta : float3(0);
+                    pattern = float3(lens.xy + d.xy * ((proj.z - lens.z) / d.z), 0);
+                }
+                if (bounce == 0 && raw.pattern.x == SH_RIPPLE && raw.pattern.y > 0.0f) {
+                    view = ripple_view(cfg, screen, disk, cameraDelta, d);
+                }
+            }
+            Mat m = eval_material(raw, point, local, pattern, n, view, fp, sc.info, sc.pixels, ground);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);
@@ -360,27 +381,43 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
         // Centre before adding jitter to retain subpixel precision.
-        float2 uv = (float2(xy) - halfSize + rng.pair()) / halfSize.y;
+        uint jitterX = rng.draw();
+        uint jitterY = rng.draw();
+        float2 jitter = float2(uniform01(jitterX), uniform01(jitterY));
+        float2 uv = (float2(xy) - halfSize + jitter) / halfSize.y;
         float3 delta = cfg.right.xyz * uv.x - cfg.up.xyz * uv.y;
+        uint disk = 0;
         float3 o = cfg.pos.xyz;
         float3 d = cfg.forward.xyz;
         if (cfg.forward.w > 0.0f) {
-            o += delta * cfg.forward.w;
+            delta *= cfg.forward.w;
+            o += delta;
         } else {
             d += delta * cfg.pos.w;
+            // Subtract before rounding. One lost jitter bit can skip a ground tile.
+            if (cfg.origin.w >= 0.0f && abs(d.z) < 0.01f) {
+                uint fraction = as_type<uint>(cfg.posLow.w);
+                float subpixel = float(max(fraction, jitterY) - min(fraction, jitterY)) * 0x1p-32f;
+                float rows = (cfg.origin.w - float(xy.y)) + (fraction < jitterY ? -subpixel : subpixel);
+                d.z = rows * (cfg.up.z * cfg.params.z);
+            }
             if (cfg.right.w > 0.0f) {
                 // Project in camera-relative coordinates before rounding the lens origin.
-                float3 focus = d * (cfg.up.w / dot(d, cfg.forward.xyz));
-                float radius = cfg.right.w * 0.5f * sqrt(rng.f());
-                float angle = 2.0f * PI * rng.f();
-                float3 lens = radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
-                o += lens;
-                d = focus - lens;
+                float focus = cfg.up.w / dot(d, cfg.forward.xyz);
+                disk = rng.draw();
+                float radius = cfg.right.w * 0.5f * sqrt(uniform01(disk));
+                // Reduce to the nearest half turn before converting to float.
+                uint turn = rng.draw();
+                float angle = float(as_type<int>(turn << 1)) * 0x1p-32f;
+                if (turn + 0x40000000u >= 0x80000000u) radius = -radius;
+                delta = radius * (cfg.right.xyz*cospi(angle) + cfg.up.xyz*sinpi(angle));
+                o += delta;
+                d = fma(d, float3(focus), -delta);
             }
             d = unit(d);
         }
         float3 albedo = 0.0f, normal = 0.0f;
-        float3 c = trace_path(sc,o,d,rng,albedo,normal);
+        float3 c = trace_path(sc,o,d,delta,uint4(xy,jitterX,jitterY),disk,rng,albedo,normal);
         if (!all(isfinite(c))) c = 0.0f;
         float y = lum(c);
         sum.color += float4(c,y*y);

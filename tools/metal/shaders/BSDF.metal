@@ -3,8 +3,8 @@
 inline float3 cosine_sample(float3 n, float r1, float r2) {
     float3 t, b;
     onb(n, t, b);
-    float phi = 2.0f * PI * r1;
-    return unit(sqrt(r2) * (t * cos(phi) + b * sin(phi)) + n * sqrt(max(1.0f - r2, 0.0f)));
+    float phi = 2.0f * r1, r = sqrt(r2);
+    return unit(t * (r * cospi(phi)) + b * (r * sinpi(phi)) + n * sqrt(max(1.0f - r2, 0.0f)));
 }
 
 inline float fresnel_dielectric(float cos_i, float eta) {

@@ -29,6 +29,10 @@ inline uint sample_cdf(const device T *items, uint count, uint draw) {
     return lo;
 }
 
+inline float uniform01(uint bits) {
+    return min(float(bits) * 0x1p-32f, 0x1.fffffep-1f);
+}
+
 constant uint SOBOL_DIMS = 24u;
 
 struct Rng {
@@ -75,7 +79,7 @@ struct Rng {
         return u;
     }
     float f() {
-        return min(float(draw()) * 0x1p-32f, 0x1.fffffep-1f);
+        return uniform01(draw());
     }
     float2 pair(bool discard = false) {
         // Only a whole Sobol pair can be skipped without updating next or PCG.
