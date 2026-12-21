@@ -19,7 +19,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     if (dsq < 1e-12f) return {};
     float dist = sqrt(dsq);
     float3 wi = dv / dist;
-    float3 ng = unit(cross(e1, e2));
+    float3 ng = sc.attrs[e.tri].plane.xyz;
     float co = -dot(ng,wi);
     if (co <= 1e-6f) return {};
     float pdf = e.lum * dsq / (total * co);
@@ -34,23 +34,23 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
 
-inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 p, float3 po,
-                            float3 n, float3 ng, float3 wo, float3 probs,
+inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, const thread Hit &s,
+                            float3 po, float3 n, float3 wo, float3 probs,
                             thread Rng &rng, uint index) {
     LightSample ls;
     if (index < sc.cfg->counts.y) {
-        ls = sample_light(sc.lights[index], p, rng);
+        ls = sample_light(sc.lights[index], s.p, rng);
     } else if (index == sc.cfg->counts.y && sc.cfg->world.image.x != 0u) {
         ls = sample_env(sc.cfg->world, rng, sc.pixels);
     } else {
-        ls = emissive_sample(sc,p,rng);
+        ls = emissive_sample(sc,s.p,rng);
     }
     // A light inside the shadow offset still illuminates the surface.
-    if (dot(ls.wi,ng) <= 0.0f) return 0.0f;
+    if (dot(ls.wi,s.ng) <= 0.0f) return 0.0f;
     float pdf;
     float3 f = eval_opaque(m, n, wo, ls.wi, probs, ls.pdf > 0.0f ? &pdf : nullptr);
     if (max3(f) <= 0.0f) return 0.0f;
-    float3 tr = visibility(sc, po, ls.wi, ls.dist);
+    float3 tr = visibility(sc, po, ls.wi, ls.dist, s.tri);
     if (max3(tr) <= 0.0f) return 0.0f;
     float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf) : 1.0f;
     return f * ls.radiance * tr * weight;
@@ -63,7 +63,7 @@ inline float3 sample_diffuse(float3 n, thread Rng &rng) {
 
 // Random-walk subsurface scattering, with a different mean free path per channel.
 inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat &m,
-                    thread Hit &s, thread float3 &n, thread float3 &wo,
+                    thread Hit &s, thread float &eps, thread float3 &n, thread float3 &wo,
                     thread float3 &beta, thread Rng &rng) {
     float weight = saturate(raw.fx.w) * (1.0f - m.metallic);
     if (rng.f() >= 0.5f * weight) {
@@ -78,7 +78,7 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
     float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f*saturate(alb));
     float2 u = rng.pair();
     float3 d = cosine_sample(-s.ng, u.x, u.y / (m.ior*m.ior));
-    float3 o = s.p - s.ng*epsilon_at(s.p);
+    float3 o = s.p - s.ng*eps;
     for (uint i = 0; i < 256; ++i) {
         uint k = min(uint(rng.f()*3.0f),2u);
         float dist = -log(1.0f - rng.f()) / extinction[k];
@@ -88,6 +88,7 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
         if (hit) {
             beta *= w * tr * (6.0f / max(tr.x + tr.y + tr.z,1e-30f));
             s = exit;
+            eps = epsilon_at(s.p + sc.cfg->origin.xyz);
             s.ng = -s.ng;
             s.n = n = wo = -s.n;
             m.lam = true;
@@ -130,7 +131,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             float dist = found ? s.t : 1e30f;
             if (any(extinction != 0.0f)) beta *= exp(-extinction * dist);
             if (cfg.world.bottom.w > 0.0f) {
-                fog(cfg.world, o, d, dist, L, beta);
+                fog(cfg.world, o + cfg.origin.xyz, d, dist, L, beta);
                 if (max3(beta) <= 0.0f) break;
             }
             float cap = bounce >= 2 ? cfg.params.y : 0.0f;
@@ -171,13 +172,37 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             const device RawMat &raw = sc.materials[s.mat];
             float3 n = s.n;
             float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
-            Mat m = eval_material(raw, s.p, s.p - raw.tex.xyz, n, d, fp, sc.info, sc.pixels);
+            float eps = epsilon_at(s.p + cfg.origin.xyz);
+            // A distant hit can round behind the surface by more than the shadow offset.
+            if (s.tri != 0xffffffffu && s.t * 1e-6f > eps) {
+                s.p += s.ng * dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p);
+                eps = epsilon_at(s.p + cfg.origin.xyz);
+            }
+            float3 point = s.p;
+            // Refine the texture lookup on the triangle plane without moving the next ray.
+            if (raw.images.z && s.tri != 0xffffffffu) {
+                float3 offset = bounce == 0 ? cfg.posLow.xyz : float3(0);
+                float residual = dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p - offset);
+                float slope = dot(s.ng, d);
+                if (abs(residual) < eps * abs(slope))
+                    point += fma(d, float3(residual / slope), offset);
+            }
+            float3 local = point - raw.tex.xyz;
+            if (raw.pattern.x != 0.0f && s.tri != 0xffffffffu) {
+                // Add short ray displacements in part space before world rounding loses them.
+                local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
+                local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
+                float4 plane = sc.attrs[s.tri].plane;
+                float residual = plane.w - dot(plane.xyz, local);
+                float slope = dot(plane.xyz, d);
+                if (abs(slope) > 1e-5f) local += d * (residual / slope);
+            }
+            Mat m = eval_material(raw, point, local, n, d, fp, sc.info, sc.pixels);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);
             }
             if (dot(n,s.ng) < 0.0f) n = s.n;
-            float eps = epsilon_at(s.p);
             if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
                 if (++passes > 64) break;
                 seg += dist + eps;
@@ -263,11 +288,11 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             }
 
             if (guide) tint *= mix(float3(0.04f), m.base, m.metallic);
-            if (raw.fx.w > 0.0f && s.front && !scatter(sc,raw,m,s,n,wo,beta,rng)) break;
+            if (raw.fx.w > 0.0f && s.front && !scatter(sc,raw,m,s,eps,n,wo,beta,rng)) break;
             float3 probs = lobe_probs(m,dot(n,wo));
-            float3 po = s.p + s.ng * epsilon_at(s.p);
+            float3 po = s.p + s.ng * eps;
             for (uint j = 0; j < nSamples; ++j) {
-                float3 dl = direct_sample(sc,m,s.p,po,n,s.ng,wo,probs,rng,j);
+                float3 dl = direct_sample(sc,m,s,po,n,wo,probs,rng,j);
                 L += limit_energy(beta*dl,bounce >= 1 ? cfg.params.y : 0.0f);
             }
 
@@ -328,24 +353,28 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     if (job.x != 0u) sum = outputs[id];
     Rng rng;
     rng.init(cfg.options.xy,id);
-    float aspect = float(cfg.frame.x)/float(cfg.frame.y);
+    float2 halfSize = 0.5f * float2(cfg.frame.xy);
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
-        float2 uv = (float2(xy)+rng.pair()) / float2(cfg.frame.xy) * 2.0f - 1.0f;
-        float3 delta = cfg.right.xyz * (uv.x*aspect) - cfg.up.xyz * uv.y;
+        // Centre before adding jitter to retain subpixel precision.
+        float2 uv = (float2(xy) - halfSize + rng.pair()) / halfSize.y;
+        float3 delta = cfg.right.xyz * uv.x - cfg.up.xyz * uv.y;
         float3 o = cfg.pos.xyz;
         float3 d = cfg.forward.xyz;
         if (cfg.forward.w > 0.0f) {
             o += delta * cfg.forward.w;
         } else {
-            d = unit(d + delta * cfg.pos.w);
+            d += delta * cfg.pos.w;
             if (cfg.right.w > 0.0f) {
-                float3 focus = o + d * (cfg.up.w / dot(d,cfg.forward.xyz));
+                // Project in camera-relative coordinates before rounding the lens origin.
+                float3 focus = d * (cfg.up.w / dot(d, cfg.forward.xyz));
                 float radius = cfg.right.w * 0.5f * sqrt(rng.f());
                 float angle = 2.0f * PI * rng.f();
-                o += radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
-                d = unit(focus - o);
+                float3 lens = radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
+                o += lens;
+                d = focus - lens;
             }
+            d = unit(d);
         }
         float3 albedo = 0.0f, normal = 0.0f;
         float3 c = trace_path(sc,o,d,rng,albedo,normal);

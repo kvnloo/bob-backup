@@ -39,6 +39,8 @@ struct Config {
     options: U4,
     world: [F4; 7],
     image: U4,
+    pos_low: F4,
+    origin: F4,
 }
 
 #[repr(C)]
@@ -46,6 +48,16 @@ struct RawMat {
     fields: [F4; 11],
     images: U4,
     window_faces: [i64; 2],
+    tex_low: F4,
+}
+
+#[repr(C)]
+struct ImageInfo {
+    width: u32,
+    height: u32,
+    offset: u32,
+    aspect: f32,
+    phase: F4,
 }
 
 #[repr(C)]
@@ -71,8 +83,9 @@ struct Timings {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Config>() == 256);
-    assert!(std::mem::size_of::<RawMat>() == 13 * 16);
+    assert!(std::mem::size_of::<Config>() == 18 * 16);
+    assert!(std::mem::size_of::<RawMat>() == 14 * 16);
+    assert!(std::mem::size_of::<ImageInfo>() == 32);
     assert!(std::mem::size_of::<Emitter>() == 16);
 };
 
@@ -116,7 +129,18 @@ fn f4(x: Real, y: Real, z: Real, w: Real) -> F4 {
     [x.to_f32(), y.to_f32(), z.to_f32(), w.to_f32()]
 }
 
-fn material(m: &Material, tex: (V3, Real)) -> RawMat {
+fn low(v: V3) -> F4 {
+    let residual = |x: Real| (x.get() - f64::from(x.to_f32())) as f32;
+    [residual(v.x), residual(v.y), residual(v.z), 0.0]
+}
+
+fn material(m: &Material, tex: (V3, Real), origin: V3) -> RawMat {
+    let centre = tex.0.sub(origin);
+    let snow = if m.sk == super::SH_ALPINE {
+        if m.snow.get() == 0.0 { tex.1 * 0.35 } else { m.snow - tex.0.z }
+    } else {
+        m.snow
+    };
     RawMat {
         fields: [
             xyz(m.color, m.alpha.to_f32()),
@@ -124,14 +148,15 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
             xyz(m.emissive.mul(m.emission_strength), m.lit.to_f32()),
             f4(m.metallic, m.roughness, m.transmission, m.ior),
             f4(m.clearcoat, m.sheen, m.aniso, m.depth),
-            [m.sk as f32, m.bump.to_f32(), m.snow.to_f32(), m.tscale.to_f32()],
+            [m.sk as f32, m.bump.to_f32(), snow.to_f32(), m.tscale.to_f32()],
             xyz(m.fx, m.sss.to_f32()),
             xyz(m.edge, m.rough_var.to_f32()),
-            xyz(tex.0, tex.1.to_f32()),
+            xyz(centre, tex.1.to_f32()),
             xyz(m.sss_radius, 0.0),
             xyz(m.sss_color, 0.0),
         ],
         images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
+        tex_low: low(centre),
         // Truncate before rounding the part centre to f32, or entire floors change.
         window_faces: if m.sk == super::SH_WINDOWS {
             let f = tex.0.x * 7.3 + tex.0.y * 3.1;
@@ -142,12 +167,12 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
     }
 }
 
-fn light(l: &RLight) -> [F4; 7] {
+fn light(l: &RLight, origin: V3) -> [F4; 7] {
     // Squared chord length is 2(1 - cos). Narrow cones lose their width in f32 cosine space.
     let outer = 2.0 * (1.0 - l.cos_out.get());
     let falloff = 0.5 / (l.cos_in.get() - l.cos_out.get()).max(1e-6);
     [
-        xyz(l.pos, l.kind as f32),
+        xyz(l.pos.sub(origin), l.kind as f32),
         xyz(l.dir, l.size.to_f32()),
         xyz(l.t, l.radius.to_f32()),
         xyz(l.b, l.cos_max.to_f32()),
@@ -199,20 +224,48 @@ fn hdr_weights_rows_and_keeps_dim_texels() {
     assert_eq!(pixels[6][3].to_bits(), u32::MAX);
 }
 
-// Avoid silently turning a small object at a large world offset into a plane.
-pub(super) fn check_bounds(lo: V3, hi: V3) -> Result<(), String> {
-    let size = hi.sub(lo);
-    for axis in 0..3 {
-        if size.axis(axis) > size.max_comp() * 1e-9 && lo.axis(axis).to_f32() == hi.axis(axis).to_f32() {
-            return Err("Metal would flatten a mesh at these coordinates. Move the scene closer to the origin or use --cpu.".to_owned());
+// Use a mesh-centred frame only on axes where it also improves camera precision.
+// The midpoint stays fixed as the camera moves, allowing geometry reuse.
+fn scene_origin(camera: V3, bounds: &[(V3, V3)]) -> Result<V3, String> {
+    let Some(&(mut lo, mut hi)) = bounds.first() else { return Ok(V3::zero()) };
+    for &(a, b) in bounds {
+        lo = lo.min(a);
+        hi = hi.max(b);
+    }
+    let shift = |axis| {
+        let mid = ((lo.axis(axis) + hi.axis(axis)) * 0.5).to_f32();
+        let delta = Real(f64::from(mid));
+        if [lo, hi, camera].iter().all(|p| {
+            let x = p.axis(axis).get();
+            (x - delta.get()).abs() < x.abs()
+        }) { delta } else { Real(0.0) }
+    };
+    let origin = V3 { x: shift(0), y: shift(1), z: shift(2) };
+    for &(min, max) in bounds {
+        let size = max.sub(min);
+        let (a, b) = (min.sub(origin), max.sub(origin));
+        for axis in 0..3 {
+            if size.axis(axis) > size.max_comp() * 1e-9 && a.axis(axis).to_f32() == b.axis(axis).to_f32() {
+                return Err("Metal would flatten a mesh at these coordinates. Move the scene closer to the origin or use --cpu.".to_owned());
+            }
         }
     }
-    Ok(())
+    Ok(origin)
+}
+
+#[test]
+fn keep_thin_parts_or_reject_a_lossy_frame() {
+    let a = V3::splat(Real(1e9));
+    let b = V3::splat(Real(1e9 + 1.0));
+    assert_eq!(a.x.to_f32(), b.x.to_f32());
+    assert_eq!(scene_origin(a, &[(a, b)]).unwrap(), a);
+    assert!(scene_origin(a, &[(a, b), (V3::zero(), b)]).is_err());
 }
 
 pub(super) fn render(
     ctx: &Ctx,
     cam: &Cam,
+    bounds: &[(V3, V3)],
     rs: &RenderSettings,
     [w, h, spp]: [usize; 3],
     exposure: f64,
@@ -226,29 +279,34 @@ pub(super) fn render(
     if bloom.0 > 0.0 && h > 16_384 {
         return Err("Metal bloom supports heights up to 16384. Set render(bloom=0) or use --cpu.".to_owned());
     }
+    let origin = scene_origin(cam.pos, bounds)?;
     let bvh = ctx.bvh;
     let n = bvh.tris.len();
     if n > u32::MAX as usize / 3 || ctx.edges.len() > u32::MAX as usize {
         return Err("Metal triangle or edge index exceeds 32 bits".to_owned());
     }
+    let floor = ctx.ground.map_or(0.0, |(z, _)| z.get());
     let mut vertices = Vec::with_capacity(n * 3);
-    for t in &bvh.tris {
+    let mut attrs = Vec::with_capacity(n);
+    for (t, a) in bvh.tris.iter().zip(&bvh.attrs) {
         for p in [t.p0, t.p0.add(t.e1), t.p0.add(t.e2)] {
-            let v = xyz(p, 0.0);
+            // Preserve height above ground before rounding world coordinates.
+            let v = xyz(p.sub(origin), (p.z.get() - floor) as f32);
             if !v.iter().all(|x| x.is_finite()) {
                 return Err("Metal requires finite single-precision coordinates".to_owned());
             }
             vertices.push(v);
         }
+        // Compute the geometric normal and part-local plane before rounding the vertices.
+        let ng = t.e1.cross(t.e2).norm_in();
+        let plane = t.p0.sub(ctx.tex[a.mat as usize].0).dot(ng);
+        attrs.push([
+            xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)),
+            xyz(a.n2, 0.0), xyz(ng, plane.to_f32()),
+        ]);
     }
-    let attrs: Vec<_> = bvh
-        .attrs
-        .iter()
-        .map(|a| [xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)), xyz(a.n2, 0.0)])
-        .collect();
     let edges: Vec<_> = ctx.edges.iter().map(|&v| xyz(v, 0.0)).collect();
-    let materials: Vec<_> = ctx.mats.iter().zip(ctx.tex).map(|(m, &t)| material(m, t)).collect();
-    let lights: Vec<_> = ctx.lights.iter().map(light).collect();
+    let lights: Vec<_> = ctx.lights.iter().map(|l| light(l, origin)).collect();
     let emitters: Vec<_> = ctx
         .emit_tri
         .iter()
@@ -258,7 +316,7 @@ pub(super) fn render(
             Emitter { tri, cutoff, lum: ctx.emit_lum[i].to_f32(), mat: bvh.attrs[tri as usize].mat }
         })
         .collect();
-    let mut images = Vec::new();
+    let mut offsets = Vec::new();
     let mut pixels = Vec::new();
     let mut hdri = [0; 4];
     for (i, img) in ctx.imgs.iter().enumerate() {
@@ -266,23 +324,45 @@ pub(super) fn render(
         if start.saturating_add(img.px.len()) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        images.push([img.w as u32, img.h as u32, start as u32, 0]);
+        offsets.push(start as u32);
         if i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty() {
             hdri = pack_env(ctx.env, &mut pixels);
         } else {
             pixels.extend(img.px.iter().map(|&p| xyz(p, 0.0)));
         }
     }
-    if ctx.mats.iter().flat_map(|m| m.ti).any(|id| id as usize > images.len()) {
-        return Err("missing texture referenced by a material".to_owned());
+    // Keep only fractional tile offsets before converting to float. The same
+    // image can have different scales on different parts.
+    let mut images = Vec::new();
+    let mut materials = Vec::with_capacity(ctx.mats.len());
+    for (m, &tex) in ctx.mats.iter().zip(ctx.tex) {
+        let mut raw = material(m, tex, origin);
+        for id in &mut raw.images[..3] {
+            if *id == 0 { continue; }
+            let i = *id as usize - 1;
+            let img = ctx.imgs.get(i).ok_or("missing texture referenced by a material")?;
+            let aspect = img.w as f64 / img.h as f64;
+            let tile = origin.mul(Real(m.tscale.get().recip()));
+            let phase = [tile.x.get(), tile.y.get(), tile.y.get() * aspect, tile.z.get() * aspect];
+            images.push(ImageInfo {
+                width: img.w as u32,
+                height: img.h as u32,
+                offset: offsets[i],
+                aspect: aspect as f32,
+                phase: phase.map(|x| x.fract() as f32),
+            });
+            *id = images.len() as u32;
+        }
+        materials.push(raw);
     }
     let world = ctx.world;
     // Drop full turns before rounding away the fractional rotation.
     let rotation = (ctx.env.rot.get() % std::f64::consts::TAU) as f32;
-    let (ground_z, ground_id) = ctx.ground.map_or((0.0, u32::MAX), |(z, id)| (z.to_f32(), id as u32));
+    let (ground_z, ground_id) = ctx.ground.map_or((0.0, u32::MAX), |(z, id)| ((z - origin.z).to_f32(), id as u32));
+    let pos = cam.pos.sub(origin);
     let cfg = Config {
         camera: [
-            xyz(cam.pos, cam.tan_half.to_f32()),
+            xyz(pos, cam.tan_half.to_f32()),
             xyz(cam.fwd, if cam.ortho { cam.ortho_h.to_f32() } else { 0.0 }),
             xyz(cam.right, cam.aperture.to_f32()),
             xyz(cam.up, cam.focus.to_f32()),
@@ -301,6 +381,8 @@ pub(super) fn render(
             [rotation, 0.0, 0.0, 0.0],
         ],
         image: hdri,
+        pos_low: low(pos),
+        origin: xyz(origin, 0.0),
     };
     let buffers = [
         blob(slice::from_ref(&cfg)),

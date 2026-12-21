@@ -20,6 +20,7 @@ struct RawMat {
     float4 sssColor;
     uint4 images;       // 1-based colour, roughness, bump; w brush mode
     long2 windowFaces;  // seeds for negative and positive wall normals
+    float4 texLow;      // residual of the part centre
 };
 
 struct Mat {
@@ -64,12 +65,17 @@ struct Config {
     uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
     uint4 options;  // seed low, seed high, all opaque, unused
     World world;
+    float4 posLow;  // camera position remainder after conversion to float
+    float4 origin;  // world position of the scene origin
 };
 
-struct ImageInfo { uint width, height, offset, reserved; };
+struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };
 struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
 struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
-struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
+struct Attr {
+    float4 n0, n1, n2; // n0.w = bitcast material index, n1.w = bitcast edge index
+    float4 plane;      // geometric normal and signed distance from the part centre
+};
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // radiance pre-divided by pdf
 
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }

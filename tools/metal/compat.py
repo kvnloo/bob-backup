@@ -148,8 +148,8 @@ fn put_io_error(e: &std::io::Error, out: &mut String) { write!(out, "{e}").unwra
         # Restrict the dispatch edits to render's body, which closes at column zero.
         before, source, after = re.split(r"(?ms)(^pub fn render<.*?^\})", source)
         hook("clock: C) -> Image", "metal: bool, clock: C) -> Result<Image, String>", prefix="")
-        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && !rs.transparent;")
-        hook("let (plo, phi) = m.bbox();", r"\g<0>\n        if metal { gpu::check_bounds(plo, phi)?; }")
+        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && !rs.transparent;\n    let mut metal_bounds = Vec::new();")
+        hook("let (plo, phi) = m.bbox();", r"\g<0>\n        if metal { metal_bounds.push((plo, phi)); }")
         binding(r"\w+", lambda head, build: head + """if metal {
         Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
     } else {
@@ -160,7 +160,7 @@ fn put_io_error(e: &std::io::Error, out: &mut String) { write!(out, "{e}").unwra
     if metal {
     %s
     %s
-        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
+        return gpu::render(&ctx, &cam, &metal_bounds, rs, [w, h, spp], exp, bl, nlights);
     }""" % (binding("exp"), binding("bl")))
         hook("Image { w, h, rgb, a, stats }", '    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })')
         source = before + source + after + "\nmod gpu;\npub use gpu::device;\n"
