@@ -168,7 +168,7 @@ inline float3 mat_photo(ImageInfo im, const device float4 *pixels, float3 p,
 }
 
 // Pattern space uses the part's bounding-box centre. Texture maps use world space.
-inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
+inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread float3 &n,
                          float3 d, float fp, const device ImageInfo *info,
                          const device float4 *pixels) {
     Mat out;
@@ -178,7 +178,6 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.rough = m.pbr.y;
     uint kind = uint(m.pattern.x);
     float bump = m.pattern.y;
-    float3 local = pw - m.tex.xyz;
     if (kind) {
         float3 p = local;
         float scale = m.secondary.w;

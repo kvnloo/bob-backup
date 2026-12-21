@@ -189,6 +189,7 @@ inline float power_heuristic(float a, float b) {
     // The densities of distant mesh emitters can overflow when squared.
     float scale = max(a, b);
     if (scale <= 0.0f) return 1.0f;
-    float x = a / scale, y = b / scale;
-    return x * x / (x * x + y * y);
+    float r = min(a, b) / scale;
+    float r2 = r * r;
+    return (a >= b ? 1.0f : r2) / (1.0f + r2);
 }

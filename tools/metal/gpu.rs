@@ -50,9 +50,9 @@ struct RawMat {
 #[repr(C)]
 struct Emitter {
     tri: u32,
-    cdf: f32,
+    cutoff: u32,
     lum: f32,
-    pad: f32,
+    mat: u32,
 }
 
 #[repr(C)]
@@ -135,6 +135,9 @@ fn material(m: &Material, tex: (V3, Real)) -> RawMat {
 }
 
 fn light(l: &RLight) -> [F4; 7] {
+    // Squared chord length is 2(1 - cos). Narrow cones lose their width in f32 cosine space.
+    let outer = 2.0 * (1.0 - l.cos_out.get());
+    let falloff = 0.5 / (l.cos_in.get() - l.cos_out.get()).max(1e-6);
     [
         xyz(l.pos, l.kind as f32),
         xyz(l.dir, l.size.to_f32()),
@@ -142,8 +145,50 @@ fn light(l: &RLight) -> [F4; 7] {
         xyz(l.b, l.cos_max.to_f32()),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [l.cos_out.to_f32(), l.cos_in.to_f32(), 0.0, 0.0],
+        [outer as f32, falloff as f32, l.size2.to_f32(), 0.0],
     ]
+}
+
+// Largest draw accepted by Bob's inclusive (draw * 2^-32) * total <= cdf.
+fn cdf_cutoff(cdf: f64, total: f64) -> u32 {
+    const RANGE: f64 = 4294967296.0;
+    let k = (cdf / total * RANGE).ceil() as u32;
+    k - u32::from((f64::from(k) / RANGE) * total > cdf)
+}
+
+#[test]
+fn emitter_cutoffs_keep_ties_and_adjacent_draws() {
+    let mid = 1u32 << 31;
+    assert_eq!(cdf_cutoff(1.0, 2.0), mid);
+    assert_eq!(cdf_cutoff(1.0 + 2.0f64.powi(-31), 2.0), mid + 1);
+    assert_eq!(cdf_cutoff(1.0, 3.0), u32::MAX / 3);
+    assert_eq!(cdf_cutoff(3.0, 3.0), u32::MAX);
+}
+
+// Keep RGB and the inclusive draw cutoff in the existing four-word texel.
+fn pack_env(env: &super::Env, pixels: &mut Vec<F4>) -> U4 {
+    let start = pixels.len();
+    let total = env.cdf[env.cdf.len() - 1].get();
+    let scale = env.cdf.len() as f64 / (2.0 * std::f64::consts::PI.powi(2) * total);
+    pixels.extend(env.img.iter().zip(&env.cdf).map(|(&p, c)| {
+        xyz(p, f32::from_bits(cdf_cutoff(c.get(), total)))
+    }));
+    [env.w as u32, env.h as u32, start as u32, (scale as f32).to_bits()]
+}
+
+#[test]
+fn hdr_weights_rows_and_keeps_dim_texels() {
+    let bright = V3::splat(Real(1.0));
+    let dim = V3::splat(Real(1e-8));
+    let img = super::Img { w: 2, h: 3, px: vec![bright, dim, bright, dim, bright, dim] };
+    let env = super::Env::new(&super::Scene::new().world, Some(&img));
+    let mut pixels = vec![[0.0; 4]];
+    let info = pack_env(&env, &mut pixels);
+    assert_eq!(&info[..3], &[2, 3, 1]);
+    assert!(env.cdf[2] > env.cdf[1] * 2.0); // Equatorial texels cover more solid angle.
+    assert_eq!(env.cdf[0].to_f32(), env.cdf[1].to_f32());
+    assert!(pixels[1][3].to_bits() < pixels[2][3].to_bits());
+    assert_eq!(pixels[6][3].to_bits(), u32::MAX);
 }
 
 // Avoid silently turning a small object at a large world offset into a plane.
@@ -200,7 +245,10 @@ pub(super) fn render(
         .emit_tri
         .iter()
         .enumerate()
-        .map(|(i, &tri)| Emitter { tri, cdf: ctx.emit_cdf[i].to_f32(), lum: ctx.emit_lum[i].to_f32(), pad: 0.0 })
+        .map(|(i, &tri)| {
+            let cutoff = cdf_cutoff(ctx.emit_cdf[i].get(), ctx.emit_total.get());
+            Emitter { tri, cutoff, lum: ctx.emit_lum[i].to_f32(), mat: bvh.attrs[tri as usize].mat }
+        })
         .collect();
     let mut images = Vec::new();
     let mut pixels = Vec::new();
@@ -210,18 +258,19 @@ pub(super) fn render(
         if start.saturating_add(img.px.len()) > u32::MAX as usize {
             return Err("Metal texture index exceeds 32 bits".to_owned());
         }
-        let info = [img.w as u32, img.h as u32, start as u32, 0];
-        images.push(info);
-        let env = i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty();
-        if env {
-            hdri = info;
+        images.push([img.w as u32, img.h as u32, start as u32, 0]);
+        if i + 1 == ctx.imgs.len() && !ctx.env.img.is_empty() {
+            hdri = pack_env(ctx.env, &mut pixels);
+        } else {
+            pixels.extend(img.px.iter().map(|&p| xyz(p, 0.0)));
         }
-        pixels.extend(img.px.iter().enumerate().map(|(j, &p)| xyz(p, if env { ctx.env.cdf[j].to_f32() } else { 0.0 })));
     }
     if ctx.mats.iter().flat_map(|m| m.ti).any(|id| id as usize > images.len()) {
         return Err("missing texture referenced by a material".to_owned());
     }
     let world = ctx.world;
+    // Drop full turns before rounding away the fractional rotation.
+    let rotation = (ctx.env.rot.get() % std::f64::consts::TAU) as f32;
     let (ground_z, ground_id) = ctx.ground.map_or((0.0, u32::MAX), |(z, id)| (z.to_f32(), id as u32));
     let cfg = Config {
         camera: [
@@ -241,7 +290,7 @@ pub(super) fn render(
             xyz(world.sun_dir, world.sun_strength.to_f32()),
             xyz(world.glow, world.glow_height.to_f32()),
             xyz(world.fog_color, world.fog_height.to_f32()),
-            [ctx.env.rot.to_f32(), 0.0, 0.0, 0.0],
+            [rotation, 0.0, 0.0, 0.0],
         ],
         image: hdri,
     };

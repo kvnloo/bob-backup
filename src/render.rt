@@ -152,7 +152,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 }
 
 impl Bvh {
-    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
+    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>, emitters: &mut Vec<usize>) -> Bvh {
         let n = tris.len();
         let mut boxes: Vec<(V3, V3)> = Vec::with_capacity(n);
         for t in &tris {
@@ -314,6 +314,10 @@ impl Bvh {
         while k < n {
             (*q.at_mut((*idx.at(k)))) = k;
             k += 1;
+        }
+        // Preserve scene order for sampling while triangle storage follows the BVH.
+        for id in emitters.iter_mut() {
+            *id = *q.at(*id);
         }
         idx = Vec::new();
         let mut i = 0;
@@ -1417,16 +1421,16 @@ impl<'a> Env<'a> {
             Some(i) => (i.w, i.h, i.px.as_slice()),
             None => (1, 1, &[][..]),
         };
-        let n = w.times(h);
-        let mut e = Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf: vec![rl(0.0); n] };
+        let mut cdf = Vec::with_capacity(px.len());
         let mut tot = rl(0.0);
-        let mut i = 0;
-        while i < px.len().min(n) {
-            tot += fmax((*px.at(i)).lum(), rl(0.0)) * (PI * (rl(i.over(w).f64_in()) + 0.5) / rl(h.f64_in())).sin() + 1e-9;
-            (*e.cdf.at_mut(i)) = tot;
-            i += 1;
+        for (y, row) in px.chunks(w.max(1)).enumerate() {
+            let weight = (PI * (rl(y.f64_in()) + 0.5) / rl(h.f64_in())).sin();
+            for p in row {
+                tot += fmax(p.lum(), rl(0.0)) * weight + 1e-9;
+                cdf.push(tot);
+            }
         }
-        e
+        Env { w, h, img: px, k: world.strength, rot: deg(world.hdri_rot), cdf }
     }
 
     /// Direction of continuous pixel coordinates.
@@ -1444,12 +1448,9 @@ impl<'a> Env<'a> {
     }
 
     #[inline(never)]
-    fn le(&self, world: &World, d: V3) -> V3 {
-        if self.img.is_empty() {
-            return sky(world, d);
-        }
+    fn le(&self, pixel: (Real, Real)) -> V3 {
         // Bilinear, wrapping around in x.
-        let (fx, fy) = self.pix(d);
+        let (fx, fy) = pixel;
         let (x0, y0) = ((fx - 0.5).floor(), clamp((fy - 0.5).floor(), rl(0.0), rl(self.h.minus(1).f64_in())));
         let (tx, ty) = (fx - 0.5 - x0, clamp(fy - 0.5 - y0, rl(0.0), rl(1.0)));
         let w = self.w.i64();
@@ -1460,15 +1461,15 @@ impl<'a> Env<'a> {
 
     /// Solid-angle density of `sample` for direction d.
     #[inline(never)]
-    fn pdf(&self, d: V3) -> Real {
-        let (fx, fy) = self.pix(d);
+    fn pdf(&self, d: V3, pixel: (Real, Real)) -> Real {
+        let (fx, fy) = pixel;
         let i = fy.to_usize_in().min(self.h.minus(1)).times(self.w).plus(fx.to_usize_in().min(self.w.minus(1)));
         let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
         f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64_in() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
     }
 
     #[inline(never)]
-    fn sample(&self, rng: &mut Rng) -> (V3, Real) {
+    fn sample(&self, rng: &mut Rng) -> V3 {
         let u = rng.f() * (*self.cdf.at(self.cdf.len().minus(1)));
         let (mut lo, mut hi) = (0usize, self.cdf.len().minus(1));
         while lo < hi {
@@ -1479,8 +1480,7 @@ impl<'a> Env<'a> {
                 hi = mid;
             }
         }
-        let d = self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in());
-        (d, self.pdf(d))
+        self.dir(rng.f() + lo.modulo(self.w).f64_in(), rng.f() + lo.over(self.w).f64_in())
     }
 
 }
@@ -1641,7 +1641,7 @@ fn sample_emitter(c: &Ctx, p: V3, rng: &mut Rng) -> Option<(V3, Real, V3, Real)>
     let pdf = (*c.emit_lum.at(lo)) * dist2 / (c.emit_total * cos_l);
     let mi = (*c.bvh.attrs.at(k)).mat as usize;
     let mt = &(*c.mats.at(mi));
-    let le = if mt.sk == 0 { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
+    let le = if mt.sk == 0 || (mt.sk != SH_WINDOWS && mt.lit <= rl(0.0)) { le } else { eval_material(mt, q, ng, (*c.tex.at(mi)), ng, rl(0.0), c.imgs).0.emit };
     Some((wi, dist * (1.0 - 1e-5), le, pdf))
 }
 
@@ -1778,15 +1778,22 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             None => {
                 // Only the first segment has bounce 0 (split branches start at 1).
                 miss = miss || bounce == 0;
-                let sk = c.env.le(c.world, d);
-                // With an image, light seen through glass after an opaque vertex was counted by
-                // that vertex's transmissive shadow ray; otherwise MIS against image sampling.
-                if c.env.img.is_empty() {
+                let sk = if c.env.img.is_empty() {
+                    let sk = sky(c.world, d);
                     l = acc(l, beta.hadamard(sk), bounce >= 2, c.clamp);
-                } else if !(prev_pdf == rl(0.0) && after_opaque) {
-                    let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d)) } else { rl(1.0) };
-                    l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
-                }
+                    sk
+                } else {
+                    // A transmissive shadow ray already counted this light through glass.
+                    let counted = prev_pdf == rl(0.0) && after_opaque;
+                    if counted && !guide { break; }
+                    let pixel = c.env.pix(d);
+                    let sk = c.env.le(pixel);
+                    if !counted {
+                        let w = if prev_pdf > rl(0.0) { power_heuristic(prev_pdf, c.env.pdf(d, pixel)) } else { rl(1.0) };
+                        l = acc(l, beta.hadamard(sk).mul(w), bounce >= 2, c.clamp);
+                    }
+                    sk
+                };
                 if guide {
                     albedo = tint.hadamard(sk);
                     normal = d.neg();
@@ -1978,13 +1985,17 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         }
         // One sample of the environment image.
         if !c.env.img.is_empty() {
-            let (wi, epdf) = c.env.sample(rng);
-            if epdf > rl(0.0) && wi.dot(sng) > rl(0.0) {
+            let wi = c.env.sample(rng);
+            if wi.dot(sng) > rl(0.0) {
+                let pixel = c.env.pix(wi);
+                let epdf = c.env.pdf(wi, pixel);
                 let f = eval_opaque(&m, n, wo, wi);
-                let tr = shadow(c, po, wi, rl(1e30), st);
-                if f.max_comp() > rl(0.0) && tr.max_comp() > rl(0.0) {
-                    let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp));
-                    l = acc(l, beta.hadamard(f).hadamard(c.env.le(c.world, wi)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+                if epdf > rl(0.0) && f.max_comp() > rl(0.0) {
+                    let tr = shadow(c, po, wi, rl(1e30), st);
+                    if tr.max_comp() > rl(0.0) {
+                        let w = power_heuristic(epdf, pdf_opaque(&m, n, wo, wi, lp));
+                        l = acc(l, beta.hadamard(f).hadamard(c.env.le(pixel)).hadamard(tr).mul(w / epdf), bounce >= 1, c.clamp);
+                    }
                 }
             }
         }
@@ -2202,6 +2213,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     }
     let mut tris: Vec<Tri> = Vec::with_capacity(est);
     let mut attrs: Vec<TriAttr> = Vec::with_capacity(est);
+    let mut emitters: Vec<usize> = Vec::new();
     let mut tex: Vec<(V3, Real)> = Vec::new();
     let mut mats: Vec<Material> = Vec::new();
     let mut lo = V3::splat(rl(1e300));
@@ -2249,6 +2261,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
                 }
             }
         }
+        let emits = mt.emissive.mul(mt.emission_strength).max_comp() > rl(0.0);
         mats.push(mt);
         let (plo, phi) = m.bbox();
         tex.push((plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5));
@@ -2260,6 +2273,9 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
             let p0 = (*sh.pos.at(a));
             lo = lo.min(p0).min((*sh.pos.at(b))).min((*sh.pos.at(cc)));
             hi = hi.max(p0).max((*sh.pos.at(b))).max((*sh.pos.at(cc)));
+            if emits {
+                emitters.push(tris.len());
+            }
             tris.push(Tri { p0, e1: (*sh.pos.at(b)).sub(p0), e2: (*sh.pos.at(cc)).sub(p0) });
             attrs.push(TriAttr { n0: (*sh.nrm.at(a)), n1: (*sh.nrm.at(b)), n2: (*sh.nrm.at(cc)), mat: mi, edge: if eb == u32::MAX { eb } else { eb.plus((k / 3).u32_in()) } });
             k = k.plus(3);
@@ -2270,7 +2286,7 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
         hi = V3::splat(rl(1.0));
     }
     let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs);
+    let bvh = Bvh::build(tris, attrs, &mut emitters);
     let t_bvh = clock() - t_start;
     let ground = if rs.ground && !rs.transparent {
         mats.push(rs.ground_mat.clone());
@@ -2310,25 +2326,23 @@ pub fn render<C: Fn() -> Real + Unconditional + Drop>(sc: &Scene, parts: &Vec<&M
     let env = Env::new(&world, if sc.world.hdri.is_empty() { None } else { sc.images.last() });
     let opaque: Vec<bool> = mats.iter().map(|m| m.alpha >= rl(1.0) && (m.transmission <= rl(0.0) || m.metallic >= rl(1.0))).collect();
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces: rs.bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
-    let mut k = 0;
-    while k < bvh.tris.len() {
+    for id in &emitters {
+        let k = *id;
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
         let le = m.emissive.mul(m.emission_strength);
-        if le.max_comp() > rl(0.0) {
-            let cr = bvh.tris[k].e1.cross(bvh.tris[k].e2);
-            let cl = cr.len();
-            let ll = le.lum();
-            let pw = ll * cl * 0.5;
-            if pw > rl(0.0) {
-                ctx.emit_total += pw;
-                ctx.emit_tri.push(k.u32_in());
-                ctx.emit_le.push(le);
-                ctx.emit_ng.push(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
-                ctx.emit_lum.push(ll);
-                ctx.emit_cdf.push(ctx.emit_total);
-            }
+        let t = &(*bvh.tris.at(k));
+        let cr = t.e1.cross(t.e2);
+        let cl = cr.len();
+        let ll = le.lum();
+        let pw = ll * cl * 0.5;
+        if pw > rl(0.0) {
+            ctx.emit_total += pw;
+            ctx.emit_tri.push(k.u32_in());
+            ctx.emit_le.push(le);
+            ctx.emit_ng.push(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
+            ctx.emit_lum.push(ll);
+            ctx.emit_cdf.push(ctx.emit_total);
         }
-        k += 1;
     }
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };

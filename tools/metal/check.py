@@ -119,6 +119,32 @@ def main():
             scene.write_text(source)
             compare(scene, size, spp)
 
+        # One bounce against a black world isolates direct lighting.
+        def direct(name, camera, *objects, ground=False, size="32x20", spp=4):
+            options = "" if ground else "ground=false,"
+            fixture(name, size, spp, "\n".join((
+                *objects, "world(color=(0,0,0))", f"camera({camera})",
+                f"render(threads=1,{options}bounces=1,bloom=0,denoise=false)",
+            )))
+
+        # A striped RGBE map makes lost rotation visible in the sky and its lighting.
+        hdr = tmp / "stripes.hdr"
+        row = bytes([2, 2, 0, 8, 8] + [255, 0] * 4 + [136, 32, 136, 16, 136, 129])
+        hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n" + row * 4)
+        fixture("hdr_rotation", "32x20", 4, f"""
+ball = sphere(1,segs=16,rings=12) | mat("glass")
+ground(color=(0.5,0.5,0.5))
+world(hdri="{hdr}",rotation=360000073)
+camera((0,-4,1),(0,0,0),fov=50)
+render(threads=1,bounces=4,bloom=0,denoise=false)
+""")
+
+        # A world-space float loses much of the checker pattern this far from the origin.
+        direct("translated_emitter", '(0,-65538,0),(0,-65536,0),fov=1',
+            'wall = box(2,1,2,at=(0,-65535.5,0))',
+            'lamp = box(0.03125,0.03125,0.0625,at=(0.0625,-65536.03125,0)) | mat("neon",color=(1,0.5,0.2),shader="checker",scale=60,lit=1,emission=30)',
+        )
+
         # Exercise repeated scattering without denoising away differences.
         fixture("rough_glass", "48x32", 4, """
 ball = sphere(1, segs=24, rings=16, at=(0,0,1)) | mat("glass", roughness=1)
@@ -126,6 +152,26 @@ ground(shader="checker", scale=2)
 camera((0,-3,1.3),(0,0,1),fov=40)
 render(threads=1,bounces=6,bloom=0,denoise=false)
 """)
+        # A narrow cone can round to zero width. A close light can have no shadow segment.
+        def wall_light(name, light, fov):
+            direct(name, f'(0,-2,0),(0,0,0),fov={fov}',
+                'wall = box(2,1,2,at=(0,0.5,0))',
+                f'light({light})',
+            )
+        wall_light("narrow_spot", '"spot",at=(0,-1000,0),look=(0,0,0),angle=0.04,blend=0.25,power=1e10', 20)
+        wall_light("close_point", '"point",at=(0,-0.00004,0),radius=0,power=1e-6', 0.004)
+        wall_light("close_spot", '"spot",at=(0,-0.00009,0),look=(0,0,0),angle=110,radius=0,power=1e-6', 0.004)
+
+        def sphere(name, material, size="2"):
+            fixture(name, "128x80", 12, f"""
+smooth(40)
+item = sphere(1, segs=64, rings=32, at=(0,0,1)) | mat("steel", roughness=0.25, {material})
+light("area", at=(-2,-3,4), look=(0,0,1), size={size}, power=100)
+world(color=(0.1,0.1,0.1))
+camera((1,-4,3),(0,0,1),fov=32)
+""")
+
+        sphere("rectangle", "aniso=0.95", "(2,0.5)")
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)

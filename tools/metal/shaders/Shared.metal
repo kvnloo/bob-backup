@@ -38,7 +38,7 @@ struct Light {
     float4 bitangent; // w cos_max
     float4 color;     // w power
     float4 le;        // w camera
-    float4 cone;      // cos_out, cos_in, unused, unused
+    float4 cone;      // spot squared chord, inverse falloff width, area height, unused
 };
 
 struct World {
@@ -49,7 +49,7 @@ struct World {
     float4 glow;      // w glow_height
     float4 fog;       // xyz fog_color, w fog_height
     float4 hdri;      // x rotation radians, y unused, z unused, w unused
-    uint4 image;      // width (0 = no HDRI), height, pixel offset, unused
+    uint4 image;      // width (0 = no HDRI), height, pixel offset, PDF scale (bitcast)
 };
 
 struct Config {
@@ -65,10 +65,10 @@ struct Config {
 };
 
 struct ImageInfo { uint width, height, offset, reserved; };
-struct Emitter { uint tri; float cdf; float lum; float pad; };
+struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
 struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
 struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
-struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // dist <= 0 if invalid, radiance pre-divided by pdf
+struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // radiance pre-divided by pdf
 
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }
 inline float lum(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }

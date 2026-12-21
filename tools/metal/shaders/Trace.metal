@@ -7,32 +7,29 @@ inline float3 limit_energy(float3 v, float cap) {
 
 inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng &rng) {
     float total = sc.cfg->params.w;
-    float x = rng.f() * total;
-    uint lo = 0, hi = sc.cfg->counts.z - 1;
-    while (lo < hi) {
-        uint mid = lo + ((hi - lo) >> 1);
-        if (sc.emitters[mid].cdf < x) lo = mid + 1;
-        else hi = mid;
-    }
-    Emitter e = sc.emitters[lo];
+    Emitter e = sc.emitters[sample_cdf(sc.emitters, sc.cfg->counts.z, rng.draw())];
     const device float4 *v = sc.vertices + e.tri * 3u;
     float u = sqrt(rng.f());
     float r = rng.f();
-    float3 q = mix(v[0].xyz, mix(v[1].xyz, v[2].xyz, r), u);
-    float3 dv = q - p;
+    // Sample relative to the hit so a large translation cannot round away the offset.
+    float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz;
+    float3 offset = e1 * (u * (1.0f - r)) + e2 * (u * r);
+    float3 dv = (v[0].xyz - p) + offset;
     float dsq = dot(dv,dv);
     if (dsq < 1e-12f) return {};
     float dist = sqrt(dsq);
     float3 wi = dv / dist;
-    float3 ng = geometric_normal(sc, e.tri);
+    float3 ng = unit(cross(e1, e2));
     float co = -dot(ng,wi);
     if (co <= 1e-6f) return {};
     float pdf = e.lum * dsq / (total * co);
-    const device RawMat &raw = sc.materials[as_type<uint>(sc.attrs[e.tri].n0.w)];
+    const device RawMat &raw = sc.materials[e.mat];
     float3 le = raw.emission.xyz;
     if (raw.pattern.x != 0.0f) {
         float3 n = ng;
-        le = eval_material(raw, q, n, ng, 0.0f, sc.info, sc.pixels).emit;
+        float3 local = (v[0].xyz - raw.tex.xyz) + offset;
+        le = eval_material(raw, v[0].xyz + offset, local, n, ng, 0.0f, sc.info, sc.pixels).emit;
+        if (all(le == 0.0f)) return {};
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
 }
@@ -44,14 +41,12 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
     if (index < sc.cfg->counts.y) {
         ls = sample_light(sc.lights[index], p, rng);
     } else if (index == sc.cfg->counts.y && sc.cfg->world.image.x != 0u) {
-        float3 wi = sample_env(sc.cfg->world, rng, sc.pixels);
-        float pdf = env_pdf(sc.cfg->world, wi, sc.pixels);
-        if (pdf <= 0.0f) return 0.0f;
-        ls = {wi, 1e30f, environment(sc.cfg->world, wi, sc.pixels) / pdf, pdf};
+        ls = sample_env(sc.cfg->world, rng, sc.pixels);
     } else {
         ls = emissive_sample(sc,p,rng);
     }
-    if (ls.dist <= 0.0f || dot(ls.wi,ng) <= 0.0f) return 0.0f;
+    // A light inside the shadow offset still illuminates the surface.
+    if (dot(ls.wi,ng) <= 0.0f) return 0.0f;
     float3 f = eval_opaque(m, n, wo, ls.wi);
     if (max3(f) <= 0.0f) return 0.0f;
     float3 tr = visibility(sc, po, ls.wi, ls.dist);
@@ -151,10 +146,17 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 }
             }
             if (!found) {
-                float3 skyColor = environment(cfg.world, d, sc.pixels);
-                if (cfg.world.image.x == 0u || !counted) {
-                    float w = cfg.world.image.x > 0u && pdf > 0.0f
-                        ? power_heuristic(pdf, env_pdf(cfg.world,d,sc.pixels)) : 1.0f;
+                bool hdr = cfg.world.image.x > 0u;
+                bool addSky = !hdr || !counted;
+                if (!addSky && !guide) break;
+                float2 pixel = hdr ? env_pixel(cfg.world, d) : float2(0);
+                float3 skyColor = hdr ? environment(cfg.world, pixel, sc.pixels) : sky(cfg.world, d);
+                if (addSky) {
+                    float w = 1.0f;
+                    if (hdr && pdf > 0.0f) {
+                        uint2 xy = min(uint2(pixel), cfg.world.image.xy - 1u);
+                        w = power_heuristic(pdf, env_pdf(cfg.world, xy, length(d.xy), sc.pixels));
+                    }
                     L += limit_energy(beta * skyColor * w, cap);
                 }
                 if (guide) {
@@ -168,7 +170,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             const device RawMat &raw = sc.materials[s.mat];
             float3 n = s.n;
             float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
-            Mat m = eval_material(raw, s.p, n, d, fp, sc.info, sc.pixels);
+            Mat m = eval_material(raw, s.p, s.p - raw.tex.xyz, n, d, fp, sc.info, sc.pixels);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);
