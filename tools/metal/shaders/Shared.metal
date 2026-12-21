@@ -7,27 +7,28 @@ using namespace raytracing;
 constant float PI = M_PI_F;
 
 struct RawMat {
-    float4 color;       // xyz linear base, w alpha
+    float4 color;       // xyz linear base, w positive alpha
     float4 secondary;   // xyz color2, w shader_scale
     float4 emission;    // xyz emissive * emission_strength, w lit
     float4 pbr;         // metallic, roughness, transmission, ior
-    float4 finish;      // clearcoat, sheen, aniso, depth
-    float4 pattern;     // sk as float, bump, snow, tscale
-    float4 fx;          // round, wear, dirt, sss
+    float4 finish;      // clearcoat, sheen, anisotropic aspect ratio, absorbing medium
+    float4 pattern;     // sk, bump, snow/plank/window floor cutoff, tscale
+    float4 fx;          // uses local coordinates, wear, dirt, sss
     float4 edge;        // xyz edge tint, w roughness variation
     float4 tex;         // xyz bbox centre, w half-height
-    float4 sssRadius;
-    float4 sssColor;
+    float4 sssExtinction; // xyz inverse scattering radii, w last accepted alpha draw (bitcast)
+    float4 sssColor;    // w uncovered fraction (1 - alpha)
+    float4 medium;      // xyz extinction, w transmissive shadow weight
     uint4 images;       // 1-based colour, roughness, bump; w brush mode
     long2 windowFaces;  // seeds for negative and positive wall normals
-    float4 texLow;      // residual of the part centre
+    float4 texLow;      // xyz part centre residual, w bitcast mask of part-relative photo axes
 };
 
 struct Mat {
     float3 base;
     float metallic, rough, transmission, ior, clearcoat, sheen;
     float3 emit;
-    float alpha, cc_a;
+    float cc_a;
     float3 edge;
     float asp;
     float2 brush;
@@ -63,7 +64,7 @@ struct Config {
     float4 params;  // ground z, clamp, pixel angle, emitter total
     uint4 frame;    // width, height, samples, bounces
     uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
-    uint4 options;  // seed low, seed high, all opaque, unused
+    uint4 options;  // seed low, seed high, all opaque, opaque ground
     World world;
     float4 posLow;  // camera position remainder after conversion to float
     float4 origin;  // world position of the scene origin

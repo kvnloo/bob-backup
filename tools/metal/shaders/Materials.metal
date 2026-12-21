@@ -8,15 +8,21 @@ enum PatternKind : uint {
 // Keep all 64 bits until the final step so that CPU and GPU agree on each cell.
 constant ulong3 HASH_STRIDE = ulong3(73856093ul, 19349663ul, 83492791ul);
 
-inline float mat_mix(ulong h) {
+inline uint mat_bits(ulong h) {
     h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdul;
     h = (h ^ (h >> 33)) * 0xc4ceb9fe1a85ec53ul;
-    return float((h ^ (h >> 33)) & 0xFFFFFFul) * (1.0f / 16777216.0f);
+    return uint(h ^ (h >> 33)) & 0xFFFFFFu;
+}
+
+inline float mat_mix(ulong h) { return float(mat_bits(h)) * 0x1p-24f; }
+
+inline ulong mat_key(long x, long y, long z) {
+    ulong3 h = ulong3(x, y, z) * HASH_STRIDE;
+    return h.x ^ h.y ^ h.z;
 }
 
 inline float mat_hash(long x, long y, long z) {
-    ulong3 h = ulong3(x, y, z) * HASH_STRIDE;
-    return mat_mix(h.x ^ h.y ^ h.z);
+    return mat_mix(mat_key(x, y, z));
 }
 
 // Cubically interpolated value noise. xyz are the gradient and w is the value.
@@ -60,16 +66,26 @@ inline float4 mat_fbm(float3 q, uint octaves) {
     return result / (1.0f - 2.0f * amplitude);
 }
 
-inline float mat_voronoi(float3 p) {
+// xyz are the three bump samples, w is the surface sample.
+template<bool bump>
+inline float4 mat_voronoi(float3 p, float step = 0.0f) {
     long3 cell = long3(clamp(floor(p), -4.6e18f, 4.6e18f));
-    float best2 = 1.0f;
+    float4 best2 = 1.0f;
     for (int x = -1; x <= 1; ++x) {
         for (int y = -1; y <= 1; ++y) {
             for (int z = -1; z <= 1; ++z) {
                 long3 c = cell + long3(x, y, z);
-                float3 d = (float3(c) - p) + float3(mat_hash(c.x, c.y, c.z),
+                float3 jitter = float3(mat_hash(c.x, c.y, c.z),
                     mat_hash(c.y, c.z, c.x + 7), mat_hash(c.z, c.x, c.y + 13));
-                best2 = min(best2, dot(d, d));
+                float3 d = (float3(c) - p) + jitter;
+                best2.w = min(best2.w, dot(d, d));
+                if (bump) {
+                    float3 next = (float3(c) - (p + step)) + jitter;
+                    float3 dx = float3(next.x, d.yz);
+                    float3 dy = float3(d.x, next.y, d.z);
+                    float3 dz = float3(d.xy, next.z);
+                    best2.xyz = min(best2.xyz, float3(dot(dx, dx), dot(dy, dy), dot(dz, dz)));
+                }
             }
         }
     }
@@ -101,7 +117,7 @@ inline float mat_pattern(uint kind, float3 q) {
             float streak = mat_fbm(q*float3(0.4f, 12.0f, 12.0f), 3).w;
             return 0.75f*late*late + 0.25f*streak;
         }
-        case SH_VORONOI: return mat_voronoi(q);
+        case SH_VORONOI: return mat_voronoi<false>(q).w;
         case SH_WAVE: return 0.5f + 0.5f*sin(2.0f*(q.x + mat_fbm(q*0.5f, 3).w));
         case SH_STRIPES: return 2.0f * fract(floor(q.z) * 0.5f);
         default: return 0.0f;
@@ -125,27 +141,35 @@ inline void mat_windows(const device RawMat &m, float3 p, float3 n, float fp, th
     float scale = m.secondary.w;
     float2 uv = float2(side ? p.y : p.x, p.z) * scale;
     float2 loc = fract(uv);
-    long2 cell = long2(floor(uv));
-    long face = (side ? n.x : n.y) < 0.0f ? m.windowFaces.x : m.windowFaces.y;
-    float lit = m.emission.w > 0.0f ? m.emission.w : 0.5f;
-    long group = long(floor(uv.x / floor(2.0f + 7.0f*mat_hash(cell.y, face, 7))));
-    bool on = mat_hash(group, cell.y, face) < lit || mat_hash(cell.y, face, 3) < lit*0.3f;
-    float hb = mat_hash(group, cell.y, face + 1);
-    float bright = 0.15f + 0.85f*hb*hb*hb;
     bool glass = loc.x > 0.1f && loc.x < 0.9f && loc.y > 0.3f;
     float a1 = smoothstep(0.3f, 1.5f, fp*scale), a2 = smoothstep(1.5f, 6.0f, fp*scale);
-    float hw = mat_hash(cell.x, cell.y, face);
-    float detail = on && glass && hw > 0.1f ? bright*(0.75f + 0.35f*loc.y)*(0.6f + 0.4f*hw) : 0.0f;
-    float run = on ? bright*0.56f*0.73f : 0.0f;
-    float average = (lit + (1.0f - lit)*lit*0.3f) * 0.36f*0.56f*0.73f;
-    float intensity = mix(mix(detail, run, a1), average, a2);
-    float3 tint = mix(float3(1.0f, 0.72f, 0.45f), float3(0.82f, 0.92f, 1.0f),
-                      0.7f*mat_hash(face, 1, 2) + 0.3f*mat_hash(group, cell.y, 5));
-    out.emit = m.emission.xyz * tint * intensity;
     float pane = mix(glass ? 1.0f : 0.0f, 0.56f, a1);
     out.base = mix(m.color.xyz, m.secondary.xyz, pane);
     out.metallic = mix(out.metallic, 0.6f, pane);
     out.rough = mix(out.rough, 0.05f, pane);
+    out.emit = 0.0f;
+    if (pane == 0.0f) return;
+
+    long2 cell = long2(floor(uv));
+    long face = (side ? n.x : n.y) < 0.0f ? m.windowFaces.x : m.windowFaces.y;
+    float lit = m.emission.w > 0.0f ? m.emission.w : 0.5f;
+    // Compute floor(2 + 7 * hash) exactly. Rounding up adds a bay to every office.
+    uint bays = 2u + ((7u * mat_bits(mat_key(cell.y, face, 7))) >> 24);
+    long group = long(floor(uv.x / float(bays)));
+    float intensity = (lit + (1.0f - lit)*lit*0.3f) * 0.36f*0.56f*0.73f;
+    if (a2 < 1.0f) {
+        bool on = mat_hash(group, cell.y, face) < lit || mat_hash(cell.y, face, 3) < m.pattern.z;
+        if (!on && a2 == 0.0f) return;
+        float hb = mat_hash(group, cell.y, face + 1);
+        float bright = 0.15f + 0.85f*hb*hb*hb;
+        float hw = mat_hash(cell.x, cell.y, face);
+        float detail = on && glass && hw > 0.1f ? bright*(0.75f + 0.35f*loc.y)*(0.6f + 0.4f*hw) : 0.0f;
+        float run = on ? bright*0.56f*0.73f : 0.0f;
+        intensity = mix(mix(detail, run, a1), intensity, a2);
+    }
+    float3 tint = mix(float3(1.0f, 0.72f, 0.45f), float3(0.82f, 0.92f, 1.0f),
+                      0.7f*mat_hash(face, 1, 2) + 0.3f*mat_hash(group, cell.y, 5));
+    out.emit = m.emission.xyz * tint * intensity;
 }
 
 // Bob repeats each photo tile but clamps bilinear taps at that tile's border.
@@ -191,9 +215,15 @@ inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread
         }
         // Keep faces on a cell boundary (e.g. the ground plane) in one cell.
         float3 q = p*scale + 1.234e-4f;
+        float safeScale = max(scale, 1e-3f);
+        float e = 0.025f / safeScale;
         float s, stone = 0.0f;
         float3 grad = 0.0f;
-        if (kind == SH_GRADIENT) {
+        if (kind == SH_VORONOI && bump > 0.0f) {
+            float4 samples = mat_voronoi<true>(q, e*scale);
+            s = samples.w;
+            grad = samples.xyz;
+        } else if (kind == SH_GRADIENT) {
             s = saturate(0.5f + 0.5f*p.z / max(m.tex.w, 1e-9f));
         } else if (kind == SH_NOISE || kind == SH_ALPINE) {
             float4 noise = mat_fbm(q, 5);
@@ -235,19 +265,24 @@ inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread
             out.rough = clamp(out.rough + (s - 0.5f)*0.1f, 0.02f, 1.0f);
         }
         if (bump > 0.0f) {
-            float safeScale = max(scale, 1e-3f);
-            float e = 0.025f / safeScale;
             float3 g;
             if (kind == SH_NOISE || kind == SH_ALPINE || kind == SH_RIPPLE) {
                 g = grad*scale;
+            } else if (kind == SH_STRIPES) {
+                float next = mat_pattern(SH_STRIPES, q + e*scale);
+                g = float3(0, 0, (next - s) / e);
             } else {
                 // Mortar edges use finite differences over the analytic stone gradient.
                 for (uint axis = 0; axis < 3; ++axis) {
                     float3 sampleP = q;
                     sampleP[axis] += e*scale;
-                    float value = kind == SH_BRICK
-                        ? (mat_mortar(sampleP) ? 1.0f : stone + grad[axis]*e*scale)
-                        : mat_pattern(kind, sampleP);
+                    float value;
+                    if (kind == SH_BRICK)
+                        value = mat_mortar(sampleP) ? 1.0f : stone + grad[axis]*e*scale;
+                    else if (kind == SH_VORONOI && floor(sampleP[axis]) == floor(q[axis]))
+                        value = grad[axis]; // Same 27 feature points as the surface.
+                    else
+                        value = mat_pattern(kind, sampleP);
                     g[axis] = (value - s) / e;
                 }
             }
@@ -279,7 +314,8 @@ inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread
         float3 weight = n*n;
         weight *= weight;
         float tile = m.pattern.w;
-        float3 uv = pw / tile;
+        bool3 centred = (as_type<uint>(m.texLow.w) & uint3(1,2,4)) != 0u;
+        float3 uv = select(pw, local, centred) / tile;
         if (m.images.x > 0) {
             out.base = mat_photo(info[m.images.x-1], pixels, uv, weight) * m.color.xyz;
         }
@@ -299,15 +335,14 @@ inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread
     }
     out.metallic = saturate(out.metallic);
     out.rough = clamp(out.rough, 0.02f, 1.0f);
-    out.transmission = saturate(m.pbr.z);
-    out.ior = max(m.pbr.w, 1.0001f);
-    out.clearcoat = saturate(m.finish.x);
-    out.sheen = saturate(m.finish.y);
-    out.alpha = saturate(m.color.w);
+    out.transmission = m.pbr.z;
+    out.ior = m.pbr.w;
+    out.clearcoat = m.finish.x;
+    out.sheen = m.finish.y;
     out.cc_a = 0.0025f;
     out.edge = m.edge.xyz;
     out.brush = m.images.w == 1u ? local.xy : m.images.w == 2u ? float2(-local.y, local.x) : float2(0);
-    out.asp = sqrt(1.0f - 0.9f*saturate(m.finish.z));
+    out.asp = m.finish.z;
     out.lam = false;
     return out;
 }

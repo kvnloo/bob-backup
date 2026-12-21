@@ -716,7 +716,6 @@ struct Mat {
     clearcoat: Real,
     sheen: Real,
     emit: V3,
-    alpha: Real,
     cc_a: Real, // clearcoat GGX alpha
     edge: V3,   // metal edge tint, zero = Schlick
     asp: Real,  // anisotropy: alpha along the brush frame's t is a / asp, along b a * asp
@@ -884,7 +883,6 @@ fn eval_material(m: &Material, pw: V3, n: V3, tex: (V3, Real), d: V3, fp: Real, 
             clearcoat: clamp(m.clearcoat, rl(0.0), rl(1.0)),
             sheen: clamp(m.sheen, rl(0.0), rl(1.0)),
             emit,
-            alpha: clamp(m.alpha, rl(0.0), rl(1.0)),
             cc_a: rl(0.0025),
             edge: m.edge,
             asp: if m.aniso <= rl(0.0) { rl(1.0) } else { (1.0 - 0.9 * clamp(m.aniso, rl(0.0), rl(1.0))).sqrt() },
@@ -1804,6 +1802,19 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
         };
         travel += th;
         let raw = &(*c.mats.at(s.mat));
+        let eps = 1e-5 * (1.0 + s.p.len());
+        // Alpha cutout / blend: passing straight through is not a bounce and
+        // leaves emission and denoiser guides for the surface behind it.
+        let alpha = clamp(raw.alpha, rl(0.0), rl(1.0));
+        if alpha < rl(1.0) && (alpha <= rl(0.0) || rng.f() >= alpha) {
+            if passes >= 64 {
+                break;
+            }
+            passes += 1;
+            seg_t += th + eps;
+            o = s.p.add(d.mul(eps));
+            continue;
+        }
         let (mut m, n) = eval_material(raw, s.p, s.n, (*c.tex.at(s.mat)), d, travel * c.pix * (1.0 + 30.0 * blur), c.imgs);
         if blur > rl(0.0) && m.transmission <= rl(0.0) {
             // Path regularisation (like Cycles' Filter Glossy): glossy
@@ -1813,18 +1824,6 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
             m.cc_a = fmax(m.cc_a, blur * blur);
         }
         let n = if n.dot(s.ng) < rl(0.0) { s.n } else { n };
-        let eps = 1e-5 * (1.0 + s.p.len());
-        // Alpha cutout / blend: passing straight through is not a bounce and
-        // leaves emission and denoiser guides for the surface behind it.
-        if m.alpha < rl(1.0) && (m.alpha <= rl(0.0) || rng.f() >= m.alpha) {
-            if passes >= 64 {
-                break;
-            }
-            passes += 1;
-            seg_t += th + eps;
-            o = s.p.add(d.mul(eps));
-            continue;
-        }
         if raw.fx.z > rl(0.0) && bounce < 2 {
             // Dirt settles where the surface is hemmed in: one short occlusion ray (half the
             // part's half-height, 5 mm to 20 cm) darkens and dulls crevices and corners.

@@ -25,7 +25,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float pdf = e.lum * dsq / (total * co);
     const device RawMat &raw = sc.materials[e.mat];
     float3 le = raw.emission.xyz;
-    if (raw.pattern.x != 0.0f) {
+    if (raw.pattern.x == SH_WINDOWS || (raw.pattern.x != 0.0f && raw.emission.w > 0.0f)) {
         float3 n = ng;
         float3 local = (v[0].xyz - raw.tex.xyz) + offset;
         le = eval_material(raw, v[0].xyz + offset, local, n, ng, 0.0f, sc.info, sc.pixels).emit;
@@ -65,7 +65,7 @@ inline float3 sample_diffuse(float3 n, thread Rng &rng) {
 inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat &m,
                     thread Hit &s, thread float &eps, thread float3 &n, thread float3 &wo,
                     thread float3 &beta, thread Rng &rng) {
-    float weight = saturate(raw.fx.w) * (1.0f - m.metallic);
+    float weight = raw.fx.w * (1.0f - m.metallic);
     if (rng.f() >= 0.5f * weight) {
         m.base *= 1.0f - weight;
         beta /= 1.0f - 0.5f * weight;
@@ -73,7 +73,7 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
     }
     float3 alb = max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base;
     float3 a = clamp(alb, 0.0f, 0.999f);
-    float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
+    float3 extinction = raw.sssExtinction.xyz;
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
     float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f*saturate(alb));
     float2 u = rng.pair();
@@ -170,13 +170,18 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
 
             travel += dist;
             const device RawMat &raw = sc.materials[s.mat];
-            float3 n = s.n;
-            float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
             float eps = epsilon_at(s.p + cfg.origin.xyz);
             // A distant hit can round behind the surface by more than the shadow offset.
             if (s.tri != 0xffffffffu && s.t * 1e-6f > eps) {
                 s.p += s.ng * dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p);
                 eps = epsilon_at(s.p + cfg.origin.xyz);
+            }
+            if (!cfg.options.z && raw.sssColor.w > 0.0f &&
+                (raw.color.w == 0.0f || rng.draw() > as_type<uint>(raw.sssExtinction.w))) {
+                if (++passes > 64) break;
+                seg += dist + eps;
+                o = s.p + d * eps;
+                continue;
             }
             float3 point = s.p;
             // Refine the texture lookup on the triangle plane without moving the next ray.
@@ -187,15 +192,19 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 if (abs(residual) < eps * abs(slope))
                     point += fma(d, float3(residual / slope), offset);
             }
+            float3 n = s.n;
+            float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
             float3 local = point - raw.tex.xyz;
-            if (raw.pattern.x != 0.0f && s.tri != 0xffffffffu) {
+            if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
                 // Add short ray displacements in part space before world rounding loses them.
                 local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
                 local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
-                float4 plane = sc.attrs[s.tri].plane;
-                float residual = plane.w - dot(plane.xyz, local);
-                float slope = dot(plane.xyz, d);
-                if (abs(slope) > 1e-5f) local += d * (residual / slope);
+                if (raw.pattern.x != 0.0f) {
+                    float4 plane = sc.attrs[s.tri].plane;
+                    float residual = plane.w - dot(plane.xyz, local);
+                    float slope = dot(plane.xyz, d);
+                    if (abs(slope) > 1e-5f) local += d * (residual / slope);
+                }
             }
             Mat m = eval_material(raw, point, local, n, d, fp, sc.info, sc.pixels);
             if (blur > 0.0f && m.transmission <= 0.0f) {
@@ -203,12 +212,6 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 m.cc_a = max(m.cc_a,blur*blur);
             }
             if (dot(n,s.ng) < 0.0f) n = s.n;
-            if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
-                if (++passes > 64) break;
-                seg += dist + eps;
-                o = s.p + d * eps;
-                continue;
-            }
             if (raw.fx.z > 0.0f && bounce < 2) {
                 float r = clamp(raw.tex.w * 0.5f, 0.005f, 0.2f);
                 Hit occlusion;
@@ -243,7 +246,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                 float eta = s.front ? m.ior : 1.0f/m.ior;
                 float k = 1.0f/eta;
                 float3 t, b;
-                onb(n, t, b);
+                if (!smooth) onb(n, t, b);
                 bool reflectRay = false;
                 float3 nd = d;
                 // Resample masked microfacets as in the CPU dielectric path.
@@ -276,7 +279,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                     beta *= k*k;
                     extinction = 0.0f;
                     if (s.front) {
-                        if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
+                        if (raw.finish.w > 0.0f) extinction = raw.medium.xyz;
                         else beta *= m.base;
                         tint *= m.base;
                     }
