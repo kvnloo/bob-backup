@@ -54,9 +54,12 @@ inline float3 fresnel_metal(float c, float3 reflectivity, float3 g) {
     return 0.5f * rs * (1.0f + (t3 - t4) / max(t3 + t4, 1e-30f));
 }
 
-inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
+inline void brush_frame(float3 n, float2 brush, thread float3 &t, thread float3 &b) {
     float3 c = float3(-n.y, n.x, 0.0f);
     c.x += 0.3f * max(1.0f - length(c) * 5.0f, 0.0f);
+    float3 dir = float3(brush, 0.0f);
+    dir -= n * dot(dir, n);
+    if (dot(dir, dir) > 1e-18f) c = dir;
     c -= n * dot(c, n);
     if (dot(c, c) < 1e-16f) {
         onb(n, t, b);
@@ -66,22 +69,20 @@ inline void brush_frame(float3 n, thread float3 &t, thread float3 &b) {
     b = cross(n, t);
 }
 
-// D(h), G1(v) for a brushed surface. The two roughnesses are measured
-// across and along the grooves respectively.
-inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, float asp) {
-    float3 t, b;
-    brush_frame(n, t, b);
-    float ax = min(a / asp, 1.0f), ay = a * asp;
-    float3 hh = float3(dot(h, t) / ax, dot(h, b) / ay, dot(n, h));
-    float k = dot(hh, hh);
-    float3 vv = float3(dot(v, t) * ax, dot(v, b) * ay, max(dot(n, v), 0.0f));
-    return float2(1.0f / (PI * ax * ay * k * k + 1e-30f), 2.0f * vv.z / max(vv.z + length(vv), 1e-30f));
+inline float aniso_g1(float3 v, float nv, float3 t, float3 b, float ax, float ay) {
+    float3 vv = float3(dot(v, t) * ax, dot(v, b) * ay, nv);
+    return 2.0f * nv / max(nv + length(vv), 1e-30f);
 }
 
-inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
-    float nl = dot(n, wi), nv = dot(n, wo);
-    if (nl <= 0.0f || nv <= 0.0f) return float3(0.0f);
-    if (m.lam) return float3(nl / PI);
+// Share the half vector and GGX terms between the BSDF and its sampling density.
+inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi,
+                          float3 lp, thread float *pdf) {
+    float nl = dot(n, wi), nv = max(dot(n, wo), 0.0f);
+    if (nl <= 0.0f || m.lam) {
+        float diffuse = max(nl, 0.0f) / PI;
+        if (pdf) *pdf = diffuse;
+        return float3(diffuse);
+    }
 
     float3 h = unit(wo + wi);
     float vh = saturate(dot(wo, h));
@@ -93,12 +94,22 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
         f = mix(float3(fc), fresnel_metal(vh, m.base, m.edge), m.metallic);
     }
 
-    float dg;
+    // Only the PDF clamps the view cosine at grazing angles.
+    float pdfNv = max(nv, 1e-6f);
+    float dg, density;
     if (m.asp < 1.0f) {
-        float2 dg0 = aniso_dg(n, h, wo, a, m.asp);
-        dg = dg0.x * dg0.y * aniso_dg(n, h, wi, a, m.asp).y;
+        float3 t, b;
+        brush_frame(n, m.brush, t, b);
+        float ax = min(a / m.asp, 1.0f), ay = a * m.asp;
+        float3 hh = float3(dot(h, t) / ax, dot(h, b) / ay, dot(n, h));
+        float k = dot(hh, hh);
+        float d = 1.0f / (PI * ax * ay * k * k + 1e-30f);
+        density = d * aniso_g1(wo, nv, t, b, ax, ay);
+        dg = density * aniso_g1(wi, nl, t, b, ax, ay);
     } else {
-        dg = ggx_d(n, h, a) * smith_g1(nl, a) * smith_g1(nv, a);
+        float d = ggx_d(n, h, a), g = smith_g1(nv, a);
+        dg = d * smith_g1(nl, a) * g;
+        density = d * (nv < pdfNv ? smith_g1(pdfNv, a) : g);
     }
     float inv = 1.0f / (4.0f * nv * nl + 1e-12f);
     float3 spec = f * (dg * inv);
@@ -113,12 +124,16 @@ inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
     float3 kd = (1.0f - f) * (1.0f - m.metallic);
     float3 diff = m.base * (kd + fw * m.sheen) / PI;
     float3 result = (diff + spec) * nl;
+    float specPdf = lp.y * density;
     if (m.clearcoat > 0.0f) {
         float ac = m.cc_a;
-        float dgc = ggx_d(n, h, ac) * smith_g1(nl, ac) * smith_g1(nv, ac);
+        float dc = ggx_d(n, h, ac), gc = smith_g1(nv, ac);
+        float dgc = dc * smith_g1(nl, ac) * gc;
+        specPdf += lp.z * dc * (nv < pdfNv ? smith_g1(pdfNv, ac) : gc);
         result = result * (1.0f - fc * m.clearcoat) + m.clearcoat * fc * dgc * inv * nl;
     }
-    return result;
+    if (pdf) *pdf = lp.x * nl / PI + specPdf / (4.0f * pdfNv);
+    return nv > 0.0f ? result : float3(0);
 }
 
 // Diffuse, specular and clearcoat sampling probabilities.
@@ -133,25 +148,6 @@ inline float3 lobe_probs(thread const Mat &m, float nv) {
     float ps = clamp(ws * inv, 0.1f, 0.95f);
     float pc = m.clearcoat > 0.0f ? clamp(wc * inv, 0.05f, 0.5f) : 0.0f;
     return float3(max(1.0f - ps - pc, 0.0f), ps, pc);
-}
-
-inline float pdf_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi, float3 lp) {
-    float nl = dot(n, wi);
-    if (nl <= 0.0f) return 0.0f;
-    if (m.lam) return nl / PI;
-    float3 h = unit(wo + wi);
-    float a = m.rough * m.rough;
-    float nv = max(dot(n, wo), 1e-6f);
-    float dg;
-    if (m.asp < 1.0f) {
-        float2 pair = aniso_dg(n, h, wo, a, m.asp);
-        dg = pair.x * pair.y;
-    } else {
-        dg = ggx_d(n, h, a) * smith_g1(nv, a);
-    }
-    float p = lp.y * dg;
-    if (lp.z > 0.0f) p += lp.z * ggx_d(n, h, m.cc_a) * smith_g1(nv, m.cc_a);
-    return lp.x * nl / PI + p / (4.0f * nv);
 }
 
 // Heitz 2018. Sample a visible GGX normal in stretched view space.
@@ -175,7 +171,7 @@ inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coa
     float ax = coat ? m.cc_a : m.rough * m.rough;
     float ay = ax;
     if (!coat && m.asp < 1.0f) {
-        brush_frame(n, t, b);
+        brush_frame(n, m.brush, t, b);
         ax = min(ax / m.asp, 1.0f);
         ay *= m.asp;
     } else {
