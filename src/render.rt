@@ -1071,7 +1071,7 @@ fn eval_opaque(m: &Mat, n: V3, wo: V3, wi: V3) -> V3 {
         return V3::zero();
     }
     if m.lam {
-        return m.base.mul(nl / PI);
+        return V3::splat(nl / PI);
     }
     let h = wo.add(wi).norm_in();
     let nh = fmax(n.dot(h), rl(0.0));
@@ -1163,6 +1163,9 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real)) -> Real {
     let nl = n.dot(wi);
     if nl <= rl(0.0) {
         return rl(0.0);
+    }
+    if m.lam {
+        return nl / PI;
     }
     let (pd, ps, pc) = lp;
     let h = wo.add(wi).norm_in();
@@ -1944,7 +1947,7 @@ fn trace(c: &Ctx, mut o: V3, mut d: V3, rng: &mut Rng, st: &mut Stack) -> (V3, V
                     Some((p, g, ns, w)) => {
                         beta = beta.hadamard(w).mul(rl(2.0));
                         (sp, sng, n, wo) = (p, g, ns, ns);
-                        m = Mat { base: V3::splat(rl(1.0)), metallic: rl(0.0), rough: rl(1.0), transmission: rl(0.0), ior: m.ior, clearcoat: rl(0.0), sheen: rl(0.0), emit: V3::zero(), alpha: rl(1.0), cc_a: m.cc_a, edge: V3::zero(), asp: rl(1.0), bt: V3::zero(), lam: true };
+                        m.lam = true;
                     }
                     None => break,
                 }

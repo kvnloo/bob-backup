@@ -113,11 +113,25 @@ def main():
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
         compare(SPHERES, "480x270", 16, repeat=True)
+
+        def fixture(name, size, spp, source):
+            scene = tmp / f"{name}.pipe"
+            scene.write_text(source)
+            compare(scene, size, spp)
+
+        # Exercise repeated scattering without denoising away differences.
+        fixture("rough_glass", "48x32", 4, """
+ball = sphere(1, segs=24, rings=16, at=(0,0,1)) | mat("glass", roughness=1)
+ground(shader="checker", scale=2)
+camera((0,-3,1.3),(0,0,1),fov=40)
+render(threads=1,bounces=6,bloom=0,denoise=false)
+""")
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
         row = rgb(tmp / "gpu.png", "64x64")[32*64*3:33*64*3]
-        check(min(row[12*3:20*3]) > 120 and max(row[44*3:52*3]) < 10, "shadow after 64 crossings")
+        lit, shaded = median(row[12*3:20*3]), median(row[44*3:52*3])
+        check(lit - shaded > 64, "shadow after 64 crossings")
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")

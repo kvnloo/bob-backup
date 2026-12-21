@@ -75,12 +75,13 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
         beta /= 1.0f - 0.5f * weight;
         return true;
     }
-    float3 a = clamp(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base, 0.0f, 0.999f);
-    float3 scale = 1.9f - a + 3.5f * (a - 0.8f) * (a - 0.8f);
-    float3 extinction = 1.0f / max(raw.sssRadius.xyz * scale, 1e-7f);
+    float3 alb = max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base;
+    float3 a = clamp(alb, 0.0f, 0.999f);
+    float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
-    float3 w = 1.0f - fresnel_dielectric(dot(n,wo),m.ior);
-    float3 d = sample_diffuse(-s.ng, rng);
+    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f*saturate(alb));
+    float2 u = rng.pair();
+    float3 d = cosine_sample(-s.ng, u.x, u.y / (m.ior*m.ior));
     float3 o = s.p - s.ng*epsilon_at(s.p);
     for (uint i = 0; i < 256; ++i) {
         uint k = min(uint(rng.f()*3.0f),2u);
@@ -94,9 +95,6 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
             s.ng = -s.ng;
             s.n = n = wo = -s.n;
             m.lam = true;
-            m.base = 1.0f;
-            m.metallic = m.clearcoat = 0.0f;
-            m.rough = m.asp = 1.0f;
             return true;
         }
         float3 pd = extinction * tr;
@@ -212,39 +210,48 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             seg = 0.0f;
             float3 wo = -d;
             if (m.transmission > 0.0f && rng.f() < m.transmission * (1.0f - m.metallic)) {
-                float3 h = s.n;
-                if (m.rough > 0.03f) {
-                    float2 u = rng.pair();
-                    h = ggx_sample_h(s.n,m.rough*m.rough,u.x,u.y);
-                }
+                bool smooth = m.rough <= 0.03f;
+                float a = m.rough*m.rough;
                 float eta = s.front ? m.ior : 1.0f/m.ior;
-                float ci = dot(wo,h);
-                float fr = fresnel_dielectric(max(ci,0.0f),eta);
                 float k = 1.0f/eta;
-                float c2 = 1.0f - k*k*(1.0f-ci*ci);
-                float3 reflected = unit(h*(2.0f*ci)-wo);
-                float3 transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
-                // Split the first three sharp dielectric interactions. Tracing
-                // both directions keeps the sky's reflection on glass stable.
-                bool split = !opaque && m.rough <= 0.03f && splits < 3u && fr > 0.0f && fr < 1.0f
-                             && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f;
-                if (split) {
-                    pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
-                    ++splits;
-                    beta *= (1.0f-fr);
+                float3 t, b;
+                onb(n, t, b);
+                bool reflectRay = false;
+                float3 nd = d;
+                // Resample masked microfacets as in the CPU dielectric path.
+                float2 u = smooth ? float2(0) : rng.pair();
+                for (uint attempt = 0; attempt < 8; ++attempt) {
+                    float3 h = smooth ? n : ggx_sample_vndf(n, t, b, wo, a, a, u.x, u.y);
+                    float ci = dot(wo,h);
+                    float fr = fresnel_dielectric(max(ci,0.0f),eta);
+                    float c2 = 1.0f - k*k*(1.0f-ci*ci);
+                    float3 reflected = unit(h*(2.0f*ci)-wo);
+                    float3 transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
+                    if (attempt == 0 && !opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f
+                        && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
+                        pending[queued++] = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                        ++splits;
+                        beta *= 1.0f-fr;
+                        nd = transmitted;
+                        break;
+                    }
+                    reflectRay = c2 < 0.0f || rng.f() < fr;
+                    nd = reflectRay ? reflected : transmitted;
+                    if (reflectRay == (dot(nd,s.ng) > 0.0f)
+                        && (smooth || rng.f() < smith_g1(abs(dot(nd,n)), a))) break;
+                    // Bob advances the stream even on the last rejection.
+                    if (!smooth) u = rng.pair();
                 }
-                if (!split && (rng.f() < fr || c2 < 0.0f)) {
-                    if (dot(reflected,s.ng) <= 0.0f) break;
-                    d = reflected;
-                } else {
-                    if (dot(transmitted,s.ng) >= 0.0f) break;
+                if (reflectRay != (dot(nd,s.ng) > 0.0f)) break;
+                d = nd;
+                if (!reflectRay) {
+                    beta *= k*k;
                     extinction = 0.0f;
                     if (s.front) {
                         if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
                         else beta *= m.base;
                         tint *= m.base;
                     }
-                    d = transmitted;
                 }
                 o = s.p + d*eps;
                 pdf = 0.0f;
@@ -317,7 +324,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     Output sum = {};
     if (job.x != 0u) sum = outputs[id];
     Rng rng;
-    rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    rng.init(cfg.options.xy,id);
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     for (uint s = job.x; s < job.x + job.y; ++s) {
         rng.start(s);
@@ -345,7 +352,5 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         sum.albedo.xyz += albedo;
         sum.normal.xyz += normal;
     }
-    sum.albedo.w = as_type<float>(uint(rng.state));
-    sum.normal.w = as_type<float>(uint(rng.state >> 32));
     outputs[id] = sum;
 }

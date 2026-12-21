@@ -231,6 +231,7 @@ impl Mat {
 #[derive(Clone, Copy)]
 pub struct Rng {
     state: u64,
+    initial: u64,
     inc: u64,
     /// Low-discrepancy mode: pixel key, sample index and the next dimension; the first `LD`
     /// dimensions of each sample come from Owen-scrambled Sobol pairs (Burley 2020).
@@ -282,15 +283,15 @@ fn seeds(key: u32, d: u32) -> (u32, u32, u32) {
 impl Rng {
     #[inline(never)]
     pub fn new(seed: u64, stream: u64) -> Rng {
-        let mut r = Rng { state: 0, inc: (stream << 1) | 1, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, nxt: 0, seeds: [(0, 0, 0); 12] };
+        let inc = (stream << 1) | 1;
+        let mut r = Rng { state: inc.wrapping_add(seed), initial: 0, inc, key: ((seed ^ (seed >> 32)) & 0xffff_ffff) as u32, idx: 0, dim: LD, nxt: 0, seeds: [(0, 0, 0); 12] };
         let mut p = 0;
         while p < 12 {
             r.seeds[p] = seeds(r.key, (p as u32) * 2);
             p += 1;
         }
         r.next_u32();
-        r.state = r.state.wrapping_add(seed);
-        r.next_u32();
+        r.initial = r.state;
         r
     }
     pub fn next_u32(&mut self) -> u32 {
@@ -306,6 +307,8 @@ impl Rng {
     }
     /// Starts sample `i` of a pixel in low-discrepancy mode.
     pub fn start(&mut self, i: u32) {
+        // A divergent bounce must not change the fallback stream of later samples.
+        self.state = self.initial.wrapping_add((i as u64).wrapping_mul(0x9E3779B97F4A7C15));
         self.idx = rev32(i);
         self.dim = 0;
     }

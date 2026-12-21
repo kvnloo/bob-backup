@@ -18,15 +18,6 @@ inline float fresnel_dielectric(float cos_i, float eta) {
     return 0.5f * (rs * rs + rp * rp);
 }
 
-// Draw a microfacet normal for rough dielectric transmission. Keeping sin and
-// cos unnormalized until the last step preserves very small angular deviations.
-inline float3 ggx_sample_h(float3 n, float a, float r1, float r2) {
-    float3 t, b;
-    onb(n, t, b);
-    float phi = 2.0f * PI * r1;
-    return unit((a * sqrt(r2)) * (t * cos(phi) + b * sin(phi)) + n * sqrt(max(1.0f - r2, 0.0f)));
-}
-
 inline float bsdf_pow5(float x) {
     float s = x * x;
     return s * s * x;
@@ -90,7 +81,7 @@ inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, float asp) {
 inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
     float nl = dot(n, wi), nv = dot(n, wo);
     if (nl <= 0.0f || nv <= 0.0f) return float3(0.0f);
-    if (m.lam) return m.base * (nl / PI);
+    if (m.lam) return float3(nl / PI);
 
     float3 h = unit(wo + wi);
     float vh = saturate(dot(wo, h));
@@ -163,8 +154,22 @@ inline float pdf_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi, flo
     return lp.x * nl / PI + p / (4.0f * nv);
 }
 
-// Heitz 2018. Sample visible GGX normals in stretched view space and reflect
-// the incoming ray, using the same brush frame as the density evaluation.
+// Heitz 2018. Sample a visible GGX normal in stretched view space.
+inline float3 ggx_sample_vndf(float3 n, float3 t, float3 b, float3 wo,
+                              float ax, float ay, float u1, float u2) {
+    float3 vh = unit(float3(ax * dot(wo, t), ay * dot(wo, b), max(dot(n, wo), 1e-6f)));
+    float l2 = dot(vh.xy, vh.xy);
+    float3 t1 = l2 > 0.0f ? float3(-vh.y, vh.x, 0.0f) * rsqrt(l2) : float3(1.0f, 0.0f, 0.0f);
+    float3 t2 = cross(vh, t1);
+    // Keep the angle in [-pi, pi]. Negating the radius cancels the half turn.
+    float r = -sqrt(u1), phi = fma(2.0f * PI, u2, -PI);
+    float p1 = r * cos(phi);
+    float s = 0.5f * (1.0f + vh.z);
+    float p2 = mix(sqrt(max(1.0f - p1 * p1, 0.0f)), r * sin(phi), s);
+    float3 nh = t1 * p1 + t2 * p2 + vh * sqrt(max(1.0f - p1 * p1 - p2 * p2, 0.0f));
+    return unit(t * (ax * nh.x) + b * (ay * nh.y) + n * max(nh.z, 0.0f));
+}
+
 inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coat, float u1, float u2) {
     float3 t, b;
     float ax = coat ? m.cc_a : m.rough * m.rough;
@@ -176,16 +181,7 @@ inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coa
     } else {
         onb(n, t, b);
     }
-    float3 vh = unit(float3(ax * dot(wo, t), ay * dot(wo, b), max(dot(n, wo), 1e-6f)));
-    float l2 = dot(vh.xy, vh.xy);
-    float3 t1 = l2 > 0.0f ? float3(-vh.y, vh.x, 0.0f) * rsqrt(l2) : float3(1.0f, 0.0f, 0.0f);
-    float3 t2 = cross(vh, t1);
-    float r = sqrt(u1), phi = 2.0f * PI * u2;
-    float p1 = r * cos(phi);
-    float s = 0.5f * (1.0f + vh.z);
-    float p2 = mix(sqrt(max(1.0f - p1 * p1, 0.0f)), r * sin(phi), s);
-    float3 nh = t1 * p1 + t2 * p2 + vh * sqrt(max(1.0f - p1 * p1 - p2 * p2, 0.0f));
-    float3 h = unit(t * (ax * nh.x) + b * (ay * nh.y) + n * max(nh.z, 0.0f));
+    float3 h = ggx_sample_vndf(n, t, b, wo, ax, ay, u1, u2);
     return unit(h * (2.0f * dot(wo, h)) - wo);
 }
 

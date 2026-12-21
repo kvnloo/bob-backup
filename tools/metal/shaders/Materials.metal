@@ -202,7 +202,7 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
                 float3 f = unit(float3(d.x, d.y + 1e-9f, 0.0f));
                 float3 side = float3(-f.y, f.x, 0.0f);
                 float3 g = mat_fbm(float3(dot(q, f), dot(q, side)*0.25f, q.z), 4).xyz;
-                grad = f*g.x + side*(g.y*0.25f);
+                grad = (f*g.x + side*(g.y*0.25f)) * abs(n.z);
             }
         } else if (kind == SH_BRICK) {
             float4 noise = mat_fbm(q*3.0f, 3);
