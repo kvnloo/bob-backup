@@ -375,19 +375,28 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          const device ImageInfo *info [[buffer(7)]],
                          const device float4 *pixels [[buffer(8)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
-                         device Output *outputs [[buffer(10)]],
-                         constant uint4 &job [[buffer(11)]],
+                         device float4 *outputs [[buffer(10)]],
+                         constant Job &job [[buffer(11)]],
                          uint2 tid [[thread_position_in_grid]]) {
-    uint2 xy = tid + job.zw;
+    uint2 xy = tid + uint2(job.x, job.y);
     if (any(xy >= cfg.frame.xy)) return;
     uint id = xy.y * cfg.frame.x + xy.x;
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
-    Output sum = {};
-    if (job.x != 0u) sum = outputs[id];
+    // Separate planes keep color contiguous even when there are no guides.
+    uint stride = job.guideOffset;
+    float4 color = 0, albedoSum = 0, normalSum = 0;
+    if (job.start) {
+        color = outputs[id];
+        if (stride) {
+            albedoSum = outputs[stride + id];
+            normalSum = outputs[2 * stride + id];
+        }
+    }
     Rng rng;
     rng.init(cfg.options.xy,id);
     float2 halfSize = 0.5f * float2(cfg.frame.xy);
-    for (uint s = job.x; s < job.x + job.y; ++s) {
+    uint end = job.start + job.count;
+    for (uint s = job.start; s < end; ++s) {
         rng.start(s);
         // Centre before adding jitter to retain subpixel precision.
         uint jitterX = rng.draw();
@@ -428,10 +437,30 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         float3 albedo = 0.0f, normal = 0.0f;
         float3 c = trace_path(sc,o,d,delta,uint4(xy,jitterX,jitterY),disk,rng,albedo,normal);
         if (!all(isfinite(c))) c = 0.0f;
-        float y = lum(c);
-        sum.color += float4(c,y*y);
-        sum.albedo.xyz += albedo;
-        sum.normal.xyz += normal;
+        color.xyz += c;
+        if (stride) {
+            if (cfg.frame.z > 1u) {
+                float y = lum(c);
+                color.w += y*y;
+            }
+            albedoSum.xyz += albedo;
+            normalSum.xyz += normal;
+        }
     }
-    outputs[id] = sum;
+    if (stride) {
+        if (end == cfg.frame.z) {
+            float inv = 1.0f / float(cfg.frame.z);
+            color *= inv;
+            // Resolve variance once for all nine denoiser taps.
+            float l = lum(color.xyz);
+            color.w = max(0.0f, color.w - l*l) * inv;
+            albedoSum *= inv;
+            normalSum *= inv;
+        }
+        outputs[stride + id] = albedoSum;
+        outputs[2 * stride + id] = normalSum;
+    } else if (end == cfg.frame.z) {
+        color.xyz /= float(cfg.frame.z);
+    }
+    outputs[id] = color;
 }

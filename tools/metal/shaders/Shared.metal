@@ -82,7 +82,7 @@ struct Config {
 
 struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };
 struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
-struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
+struct Job { uint start, count, x, y, guideOffset; };
 struct Attr {
     float4 n0, n1, n2; // w: material and edge indices (bitcast), scene-space plane distance
     float4 plane;      // geometric normal and signed distance from the part centre
