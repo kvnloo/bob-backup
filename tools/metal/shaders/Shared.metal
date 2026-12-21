@@ -84,7 +84,7 @@ struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };
 struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
 struct Output { float4 color; float4 albedo; float4 normal; }; // color.w = luminance second moment
 struct Attr {
-    float4 n0, n1, n2; // n0.w = bitcast material index, n1.w = bitcast edge index
+    float4 n0, n1, n2; // w: material and edge indices (bitcast), scene-space plane distance
     float4 plane;      // geometric normal and signed distance from the part centre
 };
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // radiance pre-divided by pdf
