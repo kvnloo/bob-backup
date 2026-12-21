@@ -98,7 +98,7 @@ def main():
             render(scene, "gpu", size, spp, use_default=True)
             check(gpu == rgb(tmp / "gpu.png", size), f"{scene}: Metal repeat differs")
         mae, db = metrics(rgb(tmp / "cpu.png", size), gpu)
-        line = f"{scene.stem:24} MAE {mae:.4g}  PSNR {db:.2f} dB"
+        line = f"{scene.stem:24} {size:>9}  MAE {mae:.4g}  PSNR {db:.2f} dB"
         if benchmark:
             cpu, metal = median(times["cpu"]), median(times["gpu"])
             line += f"  CPU {cpu:.3f}s  Metal {metal:.3f}s  CPU/Metal {cpu/metal:.2f}x"
@@ -163,6 +163,14 @@ render(threads=1,bounces=4,bloom=0,denoise=false)
             f'right = box(1,1,2,at=(1048576.5,0.5,0)) | mat("steel",bump_tex="{hdr}",rough_tex="{hdr}",tscale=0.27,bump=0.8)',
             'sun((0.3,1,0.2),angle=0,strength=3)',
         )
+
+        fixture("reflected_bump", "24x16", 4, f"""
+mirror = box(4,1,4,at=(0,0.5,0)) | mat("chrome",roughness=0.1)
+wall = box(6,1,6,at=(0,-3,0)) | mat("steel",bump_tex="{hdr}",texture="{hdr}",tscale=0.1,bump=2)
+world(color=(1,1,1))
+camera((0,-1,1),(0,0,1),fov=25)
+render(threads=1,ground=false,bounces=3,bloom=0,denoise=false)
+""")
 
         # Even a tiny positive lit value gates emission by the checker pattern.
         direct("translated_emitter", '(0,-65538,0),(0,-65536,0),fov=1',
@@ -417,6 +425,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
                 ("missing/out.png", "k = missing() if frame == 1 else frame\n" + script, "writing", 0),
                 ("limit.png", "render(bloom=1, frames=4, size=(8,16385))\n", "Metal bloom", 0),
+                ("missing_texture.png", 'wall = box(1) | mat(bump_tex="")\nrender(frames=2)\n', "can't read the picture", 0),
             ]:
                 failed = subprocess.run([binary, "render", "--gpu", "--out", tmp / path, "-"],
                                         input=source, text=True, capture_output=True, timeout=30)
@@ -451,13 +460,19 @@ render(size=(96,64), spp=4, frames=4, fps=12)
             examples = sorted(Path("examples").glob("*.pipe"))
             skipped = 0
             for scene in examples:
-                assets = re.findall(r'"([^"]+\.hdr)"', scene.read_text())
+                source = scene.read_text()
+                if prefix := re.search(r'^_T\s*=\s*"([^"]+)"', source, re.M):
+                    source = source.replace('_T + "', '"' + prefix[1])
+                assets = re.findall(r'"([^"]+\.hdr)"', source)
                 missing = [path for path in assets if not Path(path).is_file()]
                 if missing:
                     skipped += 1
                     print(f"SKIP {scene.name} (missing {', '.join(missing)})")
                 else:
                     compare(scene, "257x157", 12)
+                    if scene.stem == "kit_real":
+                        # Exercise the smaller bump footprint at 16:9 as well.
+                        compare(scene, "384x216", 12)
             print(f"PASS {len(examples)-skipped} examples at 257x157, 12 spp ({skipped} skipped)")
 
         if args.benchmark:

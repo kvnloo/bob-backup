@@ -40,7 +40,7 @@ inline LightSample emissive_sample(const thread Scene &sc, const thread Hit &s, 
     if (raw.pattern.x == SH_WINDOWS || (raw.pattern.x != 0.0f && raw.emission.w > 0.0f)) {
         float3 n = ng;
         float3 local = (v[0].xyz - raw.tex.xyz) + offset;
-        le = eval_material(raw, v[0].xyz + offset, local, local, n, float4(ng.xy,0,1e-9f), 0.0f, sc.info, sc.pixels).emit;
+        le = eval_material(raw, v[0].xyz + offset, local, local, n, float4(ng.xy,0,1e-9f), 0.0f, false, sc.info, sc.pixels).emit;
         if (all(le == 0.0f)) return {};
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
@@ -202,6 +202,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
             }
             float3 n = s.n;
             float fp = travel * cfg.params.z * (1.0f + 30.0f * blur);
+            bool filterBump = blur > 0.0f || (opaque && !guide);
             float3 local = point - raw.tex.xyz;
             if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
                 // Add short ray displacements in part space before world rounding loses them.
@@ -235,7 +236,7 @@ __attribute__((noinline)) float3 trace_path(const thread Scene &sc, float3 o, fl
                     view = ripple_view(cfg, screen, disk, cameraDelta, d);
                 }
             }
-            Mat m = eval_material(raw, point, local, pattern, n, view, fp, sc.info, sc.pixels, ground);
+            Mat m = eval_material(raw, point, local, pattern, n, view, fp, filterBump, sc.info, sc.pixels, ground);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);

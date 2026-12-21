@@ -76,8 +76,9 @@ The quick check exercises the geometry cases from [#34](https://github.com/Bndrw
 a repeated denoised render, shadows behind transparent objects and a three-frame animation.
 `--all` compares the parts in `bench/tasks` with Bob's recorded topology and volume, then
 compares CPU and Metal output on the examples. It lists any scenes skipped for missing assets.
-To include those scenes, run `bash bench/photoreal/fetch_hdr.sh` and
-`bash examples/textures/fetch.sh` first. The photo converter needs Pillow.
+To include those scenes, run `bash bench/photoreal/fetch_hdr.sh`,
+`bash examples/textures/fetch.sh` and `python3 examples/textures/make_textures.py`
+with NumPy and Pillow installed.
 
 `--benchmark` measures both backends in this executable. It reports the median of three fresh
 processes per backend after one warm-up each, alternating order and including PNG output. It

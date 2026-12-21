@@ -372,6 +372,35 @@ fn pack_env(env: &super::Env, pixels: &mut Vec<F4>) -> U4 {
 }
 
 #[test]
+fn bump_mips_keep_color_and_unresolved_slopes() {
+    let black = V3::zero();
+    let white = super::vf(1.0, 1.0, 1.0);
+    let mut px = [black, white, black, white, white, black, white, black].repeat(2);
+    let base = px.clone();
+    super::bump_mips(&mut px, 4, 4);
+    assert_eq!(&px[..16], base.as_slice());
+    assert_eq!(&px[16..], &[super::vf(0.0, 0.0, 2.0); 5]);
+    let mut m = Material::default_mat();
+    m.ti[2] = 1;
+    m.bump = Real(0.5);
+    m.tscale = Real(1.0);
+    let imgs = vec![super::Img { w: 4, h: 4, px }];
+    let n = super::vf(0.0, 0.0, 1.0);
+    let sample = |fp| super::photo(&m, &imgs, black, n, white, Real(0.5), Real(fp));
+    assert_eq!(sample(0.0).1, Real(0.5));
+    assert_eq!(sample(2.0), (white, Real(0.75f64.sqrt()), n));
+
+    let mut odd = vec![black; 24];
+    odd[6] = white;
+    super::bump_mips(&mut odd, 6, 4);
+    let slope = super::vf;
+    assert_eq!(&odd[24..], &[
+        slope(-0.25, -0.25, 0.5), black, slope(0.25, 0.0, 0.25),
+        slope(0.0, 0.25, 0.25), black, black,
+    ]);
+}
+
+#[test]
 fn hdr_weights_rows_and_keeps_dim_texels() {
     let bright = V3::splat(Real(1.0));
     let dim = V3::splat(Real(1e-8));

@@ -396,13 +396,25 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), String> {
-    sc.tex.push(st(&sc.world.hdri));
-    for f in &sc.tex {
-        if !f.is_empty() {
-            match std::fs::read(f).ok().and_then(|d| decode_hdr(&d)) {
-                Some((w, h, px)) => sc.images.push(Img { w, h, px }),
-                None => return Err(cat!("can't read the picture ", f, " (Radiance .hdr)")),
+    let mut bump = [false; 256];
+    if !sc.tex.is_empty() && sc.render.bounces > 0 {
+        let ground = &sc.render.ground_mat;
+        bump[ground.ti[2] as usize] = sc.render.ground && !sc.render.transparent && ground.bump != rl(0.0);
+        for (_, m) in &sc.parts {
+            if m.mat.bump != rl(0.0) {
+                bump[m.mat.ti[2] as usize] = true;
             }
+        }
+    }
+    if !sc.world.hdri.is_empty() {
+        sc.tex.push(st(&sc.world.hdri));
+    }
+    for f in &sc.tex {
+        let id = sc.images.len().plus(1);
+        let slopes = id < 256 && bump[id];
+        match std::fs::read(f).ok().and_then(|d| decode_hdr(&d, slopes)) {
+            Some((w, h, px)) => sc.images.push(Img { w, h, px }),
+            None => return Err(cat!("can't read the picture ", Quoted(f, true), " (Radiance .hdr)")),
         }
     }
     Ok(())
@@ -419,7 +431,7 @@ fn byte(b: &[u8], i: usize) -> usize {
 
 /// Radiance .hdr (run-length scanlines, as every current tool writes them), in linear light.
 #[inline(never)]
-fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+fn decode_hdr(b: &[u8], slopes: bool) -> Option<(usize, usize, Vec<V3>)> {
     let g = |i: usize| byte(b, i);
     let mut i = 2usize;
     // The resolution line follows the blank line that ends the header.
@@ -445,7 +457,8 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
         return None;
     }
-    let mut px: Vec<V3> = Vec::with_capacity(w.times(h));
+    let n = w.times(h);
+    let mut px = Vec::with_capacity(if slopes && (w | h) & 1 == 0 { n.plus(n / 3) } else { n });
     // One scanline, channel by channel.
     let mut sl = vec![0usize; w.times(4)];
     while px.len() < w.times(h) {
@@ -481,6 +494,9 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
             px.push(v3(f * (*sl.at(x)).f64(), f * (*sl.at(w.plus(x))).f64(), f * (*sl.at(w.times(2).plus(x))).f64()));
             x += 1;
         }
+    }
+    if slopes {
+        render::bump_mips(&mut px, w, h);
     }
     Some((w, h, px))
 }
