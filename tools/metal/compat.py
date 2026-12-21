@@ -5,31 +5,55 @@ not run Rattle's prover. The original .rt files remain the source of truth.
 """
 import re
 
-
-def float_helpers() -> str:
-    """Rust's formatter gives the same text as Rattle's `print_float` for Bob's use."""
-    return '''/// `x` as `{}` writes it: shortest round-trip digits, `inf` / `-inf` / `NaN`.
-#[inline(never)]
-pub fn put_f64(x: f64, out: &mut String) {
-    let _ = std::fmt::Write::write_fmt(out, format_args!("{}", x));
-}
-
-/// `x` with exactly `prec` digits after the point, as `{:.prec}` writes it.
-#[inline(never)]
-pub fn put_fixed(x: f64, prec: usize, out: &mut String) {
-    let _ = std::fmt::Write::write_fmt(out, format_args!("{:.*}", prec, x));
-}
-'''
+_DELIMITERS = re.compile(r"""//[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])'|[(){}\[\];]""")
 
 
 def convert(name: str, source: str) -> str:
     """Adapt one module by stem, using 'kernel' for kernel/src/lib.rt."""
-    def edit(old: str, new: str, expected: int = 1) -> None:
+    def sub(pattern: str, replacement, expected: int = 1, label: str = "") -> None:
         nonlocal source
-        count = source.count(old)
+        source, count = re.subn(pattern, replacement, source, flags=re.M)
         if count != expected:
-            raise ValueError(f"{name}: expected {expected} occurrence(s) of {old!r}, found {count}")
-        source = source.replace(old, new)
+            raise ValueError(f"{name}: expected {expected} match(es) for {label or pattern!r}, found {count}")
+
+    def edit(old: str, new: str, expected: int = 1) -> None:
+        sub(re.escape(old), lambda _: new, expected)
+
+    def binding(var: str, replace=None, prefix: str = "") -> str:
+        # A semicolon inside a block, string or line comment does not end a let.
+        nonlocal source
+        pattern = rf"^[ \t]*let\s+{var}\s*(?::[^=;]+)?=\s*" + prefix
+        (start,) = re.finditer(pattern, source, re.M)
+        depth = 0
+        for token in _DELIMITERS.finditer(source, start.start()):
+            ch = token[0]
+            if ch == ";" and depth == 0:
+                expr = source[start.end():token.start()]
+                if replace:
+                    source = source[:start.start()] + replace(start[0], expr) + source[token.end():]
+                return start[0] + expr + ";"
+            if ch in "({[":
+                depth += 1
+            elif ch in ")}]":
+                if not depth:
+                    break
+                depth -= 1
+        raise ValueError(f"{name}: unterminated let {var}")
+
+    def pattern(code: str) -> str:
+        # Match literal code tokens across whitespace, line comments and trailing commas.
+        gap = r"(?:\s|//[^\n]*\n)*"
+        parts = []
+        tokens = re.findall(r"\w+|::|->|&&|\+=|\S", code)
+        for i, token in enumerate(tokens):
+            part = rf"\b{token}\b" if token.isidentifier() else re.escape(token)
+            if token in (")", "}") and (tokens[i - 1].isidentifier() or tokens[i - 1] == ">"):
+                part = r"(?:," + gap + ")?" + part
+            parts.append(part)
+        return gap.join(parts)
+
+    def hook(code: str, replacement: str, prefix: str = r"^[ \t]*") -> None:
+        sub(prefix + pattern(code), replacement, label=code)
 
     # These attributes and the Drop derive are specific to Rattle. Restrict
     # substitutions to whole attribute lines, leaving strings/comments alone.
@@ -49,8 +73,69 @@ def convert(name: str, source: str) -> str:
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
         source += '\nfn write_failed(msg: &str, _: &[u8]) -> ! { panic!("{msg}") }\n'
+        source += "mod frames;\n"
+        edit("struct Opts {", "struct Opts {\n    metal: bool,")
+        edit("= Opts {", "= Opts { metal: true,")
+        edit('"--json" =>', '''"--cpu" => o.metal = false,
+            "--gpu" => o.metal = true,
+            "--device" => {
+                o.metal = match next(i)?.as_str() {
+                    "metal" | "gpu" => true,
+                    "cpu" => false,
+                    _ => return Err(st("--device expects metal or cpu")),
+                };
+                i += 1;
+            }
+            "--json" =>''')
+        edit('"spec" =>', r'''"devices" => {
+            say(&format!("cpu    {} threads\n", std::thread::available_parallelism().map_or(1, |x| x.get())));
+            say(&format!("metal  {} (ray tracing)\n", render::device()?));
+            Ok(())
+        }
+        "spec" =>''')
+        edit('"bob ", VERSION', '"bob-metal ", VERSION')
+        edit("spec_text(t)", 'spec_text(t).replace("bob ", "bob-metal ")')
+        edit("fn usage()", r'''fn usage() -> String {
+    bob_usage().replace("bob ", "bob-metal ") + "\n  bob-metal devices\n  render and eval accept --gpu (default) or --cpu"
+}
+
+fn bob_usage()''')
+
+        # Split Bob's frame function at the image load and render calls. Keep
+        # its validation, part selection and output writers in the generated code.
+        hook("written: &mut Vec<String>) -> Result<String, String> { if n > 1 {",
+             r"""fn prepare_frame(\1) -> Result<(), String> {
+    if n > 1 && (k != 0 || it.time[1].0 != n as f64 || it.time[2].0 != fps as f64) {""",
+             prefix=r"^fn render_frame\s*\(([^)]+),\s*")
+        hook("if sc.render.width.saturating_mul(sc.render.height)",
+             "    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8))")
+        hook("load_images(sc)?;", """    load_images(sc)
+}
+
+fn render_image(sc: &Scene, o: &Opts) -> Result<render::Image, String> {""")
+        binding("img", lambda _, clock: "    render::render(sc, &all, o.metal," + clock + """
+}
+
+fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize,
+               written: &mut Vec<String>) -> Result<String, String> {""", prefix=pattern("render::render(sc, &all,"))
+        hook("""let mut render_stats = String::new();
+    let mut k = 0;
+    while k < n && !o.renders.is_empty() {
+        render_stats = render_frame(&mut it, &src, o, k, n, fps, &mut written)?;
+        k += 1;
+    }""", "    let render_stats = frames::run(&mut it, &src, o, n, fps, &mut written)?;")
     elif name == "lang":
+        source = source.replace("#[inline(never)]\n#[inline(never)]", "#[inline(never)]")
         edit("asked.span(", "asked.as_str().span(")
+    elif name == "text":
+        # Use Rust's Display for floats and platform-specific I/O errors.
+        edit("use core::str::print_float::{f64_digits, Magnitude, MOST_DIGITS, ONES};",
+             "use std::fmt::Write;")
+        start = source.rindex("\n\n", 0, source.index("fn put_float_digits(")) + 2
+        end = source.index("\n}", source.index("fn kind_text(", start)) + 2
+        edit(source[start:end], """pub fn put_f64(x: f64, out: &mut String) { write!(out, "{x}").unwrap(); }
+pub fn put_fixed(x: f64, prec: usize, out: &mut String) { write!(out, "{x:.prec$}").unwrap(); }
+fn put_io_error(e: &std::io::Error, out: &mut String) { write!(out, "{e}").unwrap(); }""")
     elif name == "render":
         # Bob 1.0 uses portable SIMD, still unstable in rustc. Keep stable Rust installs working.
         edit("use std::simd::cmp::SimdPartialOrd;", "mod lanes;")
@@ -59,6 +144,26 @@ def convert(name: str, source: str) -> str:
         edit("Fn() -> Real + Unconditional + Drop", "Fn() -> Real")
         edit("Vec<V3> + Sync + Unconditional", "Vec<V3> + Sync")
         edit("hd.join()", 'hd.join().expect("render worker panicked")')
+
+        # Restrict the dispatch edits to render's body, which closes at column zero.
+        before, source, after = re.split(r"(?ms)(^pub fn render<.*?^\})", source)
+        hook("clock: C) -> Image", "metal: bool, clock: C) -> Result<Image, String>", prefix="")
+        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && !rs.transparent;")
+        hook("let (plo, phi) = m.bbox();", r"\g<0>\n        if metal { gpu::check_bounds(plo, phi)?; }")
+        binding(r"\w+", lambda head, build: head + """if metal {
+        Bvh { pairs: Vec::new(), quads: Vec::new(), root: (0, 0), tris, attrs }
+    } else {
+        %s
+    };""" % build, prefix=rf"(?={pattern('Bvh::build(')})")
+        # Reuse Bob's exposure and automatic bloom expressions for Metal.
+        binding("spp", lambda head, value: head + value + """;
+    if metal {
+    %s
+    %s
+        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
+    }""" % (binding("exp"), binding("bl")))
+        hook("Image { w, h, rgb, a, stats }", '    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })')
+        source = before + source + after + "\nmod gpu;\npub use gpu::device;\n"
     elif name == "math":
         # Rattle's Drop bound means "owns a destructor"; Rust's Drop trait does not.
         edit("pub fn discard<T: Drop>(x: T)", "pub fn discard<T>(x: T)")
@@ -69,18 +174,7 @@ def convert(name: str, source: str) -> str:
         edit("MaybeNan::new(x)", "x")
         edit("fn narrow(x: MaybeNan<f64>)", "fn narrow(x: f64)")
         edit("std::num::casts::FloatCast::cast(x)", "x as i64")
-        edit("pub fn to_usize_in(self) -> usize {\n        std::num::casts::FloatCast::cast(self.0)",
-             "pub fn to_usize_in(self) -> usize {\n        self.0 as usize")
-        edit("pub fn to_f32(self) -> f32 {\n        std::num::casts::FloatCast::cast(self.0)",
-             "pub fn to_f32(self) -> f32 {\n        self.0 as f32")
-    elif name == "text":
-        # `core::str::print_float` is internal to Rattle's std. The formatter below gives the
-        # same `{}` and `{:.prec}` text. `ErrorKind::Uncategorized` is unstable in Rust.
-        edit('std::io::ErrorKind::Uncategorized => "uncategorized error",', '_ => "uncategorized error",')
-        edit("use core::str::print_float::{f64_digits, Magnitude, MOST_DIGITS, ONES};\n", "")
-        start = source.index("/// The `{}` layout of a finite float's shortest digits")
-        end = source.index("/// Linux `strerror` text for `code`")
-        source = source[:start] + float_helpers() + "\n" + source[end:]
+        edit("std::num::casts::FloatCast::cast(self.0)", "self.0 as _", 2)
 
     # Keep rustc style allowances local to translated modules.
     if name != "main":

@@ -138,12 +138,13 @@ render(size=(96,64), spp=4, frames=4, fps=12)
                                script="k = frame + frames - 4 + fps - 12\n" + script)
             paths = [tmp / f"sequence_{k:04d}.png" for k in range(4)]
             check(result["written"] == list(map(str, paths)), "out-of-order frame list")
-            check("as=0.000ms" in result["render"].split(), "unchanged geometry rebuilt")
-            for k, path in enumerate(paths):
+            check(re.search(r"\bas=0(?:\.0+)?ms\b", result["render"]), "unchanged geometry rebuilt")
+            frames = [rgb(path, "96x64") for path in paths]
+            for k, frame in enumerate(frames):
                 invoke("render", "--gpu", "--frames", "1", "--out", single, "-",
                        script=f"k = {k}\n" + script)
-                check(path.read_bytes() == single.read_bytes(), f"frame {k} differs from independent render")
-            check(len({path.read_bytes() for path in paths}) == 4, "stale frame data")
+                check(frame == rgb(single, "96x64"), f"frame {k} differs from independent render")
+            check(len(set(frames)) == 4, "stale frame data")
             # A failing stage must stop the others, and the earliest failing frame is reported.
             for path, source, error, count in [
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
