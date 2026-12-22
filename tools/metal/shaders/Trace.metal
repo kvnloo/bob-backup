@@ -72,11 +72,12 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
     }
     // A light inside the shadow offset still illuminates the surface.
     if (dot(ls.wi,ng) <= 0.0f) return 0.0f;
-    float3 f = eval_opaque(m, n, wo, ls.wi);
+    float pdf;
+    float3 f = eval_opaque(m, n, wo, ls.wi, probs, ls.pdf > 0.0f ? &pdf : nullptr);
     if (max3(f) <= 0.0f) return 0.0f;
     float3 tr = visibility(sc, po, ls.wi, ls.dist);
     if (max3(tr) <= 0.0f) return 0.0f;
-    float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf_opaque(m,n,wo,ls.wi,probs)) : 1.0f;
+    float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf) : 1.0f;
     return f * ls.radiance * tr * weight;
 }
 
@@ -324,9 +325,9 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                 wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
             }
             if (dot(wi,s.ng) <= 0.0f) break;
-            pdf = pdf_opaque(m,n,wo,wi,probs);
+            float3 f = eval_opaque(m, n, wo, wi, probs, &pdf);
             if (pdf <= 1e-12f) break;
-            beta *= eval_opaque(m,n,wo,wi) / pdf;
+            beta *= f / pdf;
             opaque = true;
             o = po;
             d = wi;

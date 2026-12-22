@@ -342,7 +342,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 f.input[i] = [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
             } else {
                 // A zero-area triangle builds a legal empty acceleration structure.
-                static const uint8_t zeros[192] = {};
+                static const uint8_t zeros[15 * 16] = {};
                 f.input[i] = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             }
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);

@@ -21,6 +21,7 @@ struct RawMat {
     float4 grain;       // xyz direction the piece runs in, w finish (0 or 1 = none, 2 solid, 3 cloth)
     float4 thin;        // xyz its thinnest way across, w lumps of the finish to a unit of length
     uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
+    long2 windowFaces;
 };
 
 struct Mat {
