@@ -179,10 +179,8 @@ def prepare(work, windows):
     (work / "render/gpu.rs").write_text(s, encoding="utf-8")
 
     edit(work / "render.rs",
-         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, halves, render, wanted};"),
+         ("mod gpu;\npub use gpu::{device, program};", "mod bridge;\nmod gpu;\nmod select;\npub use gpu::program;\npub use select::{choose, devices, fallback, halves, render, wanted};"),
          ("pub fn render(sc: &Scene,", "fn render_on(sc: &Scene,"),
-         ("    let metal = metal && last && moment == 0;",
-          "    let metal = metal && select::can(parts, moment, last);"),
          ("        return gpu::render(",
           "        if sc.air.much > rl(0.0) {\n"
           "            let open = if rs.shutter > rl(0.0) { rs.shutter } else { rl(if sc.air.rain { 0.5 } else { 0.25 }) } / sc.air.fps;\n"

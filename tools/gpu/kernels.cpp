@@ -14,7 +14,7 @@ namespace {  // so that nothing is kept but the entries below
 #include "../metal/shaders/Shared.metal"
 struct Sheet;
 CALLED float4 mat_fbm(float3 q, uint octaves);
-CALLED Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n, float3 d, float fp,
+CALLED Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread float3 &n, float3 d, float fp,
                          const device ImageInfo *info, const device float4 *pixels, thread const Sheet &sheet);
 #ifdef BOB_INLINE
 struct Scene;
@@ -79,7 +79,7 @@ struct Job {
     const void *air;        // the weather, and the depths of the samples
     float *depth;
 };
-static_assert(sizeof(Job) == 496 && sizeof(Config) == 272 && sizeof(RawMat) == 240 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 528 && sizeof(Config) == 304 && sizeof(RawMat) == 272 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.

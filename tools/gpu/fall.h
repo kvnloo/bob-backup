@@ -12,7 +12,7 @@ struct Flake {
 // Finds the light of a flake, with so many paths. One that is small and behind something hides nothing.
 inline void light_flake(const thread Scene &sc, device Flake &f, uint samples, uint2 seed) {
     constant Config &cfg = *sc.cfg;
-    float3 at = f.light.xyz, o = cfg.pos.xyz;
+    float3 at = f.light.xyz - cfg.origin.xyz, o = cfg.pos.xyz;
     if (cfg.forward.w > 0.0f) o = at - cfg.forward.xyz * f.look.w;
     float3 d = at - o;
     float far = length(d);

@@ -147,7 +147,7 @@ fn bob_usage()""" % usage)
     load_images(sc)""")
             hook("Ok(render::render(sc, &all,", r"    let mut on = |metal| render::render(sc, &all, metal,")
             hook("sum, moment, last, held))", r"""sum, moment, last, held);
-    let metal = o.metal && auto::metal(sc);
+    let metal = o.metal && last && moment == 0 && auto::metal(sc);
     match on(metal) {
         Err(e) if metal && auto::instead(&e) => on(false),
         image => image,
@@ -155,6 +155,18 @@ fn bob_usage()""" % usage)
         else:
             hook("Ok(render::render(sc, &all,", "    render::render(sc, &all, o.metal,")
             hook("sum, moment, last, held))", "sum, moment, last, held).map_err(fail)", prefix="")
+            # After the first moment the card owns the partial sum. Replay from the original camera.
+            edit("struct Opts {", "#[derive(Clone)]\nstruct Opts {")
+            hook("let mut sum = Vec::new();", r"\g<0>\n    let held = it.held;\n    let mut cpu = None;")
+            binding("img", lambda head, args: "        let o = cpu.as_ref().unwrap_or(o);\n" + head + "match " + args.removesuffix("?") + """ {
+            Err(e) if j > 1 && o.metal && sum.is_empty() && render::fallback(&e) => {
+                cpu = Some(Opts { metal: false, ..o.clone() });
+                it.held = held;
+                j = 0;
+                continue;
+            }
+            image => image?,
+        };""", prefix=rf"(?={pattern('render_image(')})")
         # Keep Bob's loop for serial frames, but fail if the pipeline would bypass new work.
         init = pattern("let mut render_stats = String::new(); let mut k = 0;")
         loop = pattern("""while k < n && !o.renders.is_empty() {
@@ -180,8 +192,8 @@ fn bob_usage()""" % usage)
         before, source, after = re.split(r"(?ms)(^pub fn render\b.*?^\})", source)
         hook("clock: &dyn Fn() -> Real", r"metal: bool, \g<0>", prefix="")
         hook("held: &mut Held) -> Image", "held: &mut Held) -> Result<Image, String>", prefix="")
-        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && last && moment == 0;")
-        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { gpu::check_bounds(plo, phi)?; }")
+        hook("let rs = &sc.render;", r"\g<0>\n    let mut metal_bounds = Vec::new();")
+        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { metal_bounds.push(if bent { extent(&m.verts) } else { (plo, phi) }); }")
         binding(r"\w+", lambda head, build: head + """if metal
         && !(rs.photo && sc.camera.focus <= rl(0.0) && rs.frames <= rl(1.0))
         && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {
@@ -193,7 +205,7 @@ fn bob_usage()""" % usage)
         binding("exp", lambda head, value: head + value + """;
     if metal {
     %s
-        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
+        return gpu::render(&ctx, &cam, &metal_bounds, rs, [w, h, spp], exp, bl, nlights);
     }""" % binding("bl"))
         hook("Image { w, h, rgb, a, stats }", '    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })')
         source = before + source + after + "\nmod gpu;\npub use gpu::{device, program};\n"

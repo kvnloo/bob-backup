@@ -51,6 +51,7 @@ struct Near {
 // nearer to the light. Of more than four lights two are picked, by about how much they give.
 __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d, float tmax, thread Rng &rng) {
     constant World &w = sc.cfg->world;
+    float3 world = o + sc.cfg->origin.xyz;
     const device Air &a = *sc.air;
     float fog = w.bottom.w, end = min(tmax, 6.0f / fog), least = 0.02f / a.unit;
     uint n = sc.cfg->counts.y, picks = n > 4u ? 2u : n, from = 0u;
@@ -113,11 +114,12 @@ __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d
             if (ls.dist <= 0.0f) continue;
         }
         // It drifts by in banks, which the wind takes along.
-        float3 q = p * a.unit - a.wind.xyz * a.wind.w;
-        float thick = fog * (w.fog.w > 0.0f ? exp(-p.z / w.fog.w) : 1.0f) * (0.4f + 1.2f * mat_noise(q * float3(0.7f, 0.7f, 1.2f)).w);
-        if (a.low > 0.0f) thick += 2.5f * a.low * exp(-p.z * a.unit / AIR_LOW) * streaks(a, p);
-        k *= many * thick * exp(-murk(fog, w.fog.w, o, d, t) - murk(a.low, AIR_LOW / a.unit, o, d, t)) * ahead(dot(ls.wi, d), 0.5f);
-        if (k * max3(ls.radiance) > 0.0f) sum += ls.radiance * k * visibility(sc, p, ls.wi, ls.dist);
+        float3 pos = p + sc.cfg->origin.xyz;
+        float3 q = pos * a.unit - a.wind.xyz * a.wind.w;
+        float thick = fog * (w.fog.w > 0.0f ? exp(-pos.z / w.fog.w) : 1.0f) * (0.4f + 1.2f * mat_noise(q * float3(0.7f, 0.7f, 1.2f)).w);
+        if (a.low > 0.0f) thick += 2.5f * a.low * exp(-pos.z * a.unit / AIR_LOW) * streaks(a, pos);
+        k *= many * thick * exp(-murk(fog, w.fog.w, world, d, t) - murk(a.low, AIR_LOW / a.unit, world, d, t)) * ahead(dot(ls.wi, d), 0.5f);
+        if (k * max3(ls.radiance) > 0.0f) sum += ls.radiance * k * visibility(sc, p, ls.wi, ls.dist, 0xffffffffu);
     }
     return sum;
 }
@@ -126,9 +128,10 @@ __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d
 inline void air_fog(const thread Scene &sc, float3 o, float3 d, float tmax, bool first, thread Rng &rng,
                     thread float3 &radiance, thread float3 &beta) {
     constant World &w = sc.cfg->world;
+    float3 world = o + sc.cfg->origin.xyz;
     const device Air &a = *sc.air;
-    float depth = murk(w.bottom.w, w.fog.w, o, d, tmax);
-    if (a.low > 0.0f) depth += sweep(a, o, d, tmax);
+    float depth = murk(w.bottom.w, w.fog.w, world, d, tmax);
+    if (a.low > 0.0f) depth += sweep(a, world, d, tmax);
     if (a.lit != 0u && first) radiance += beta * halo(sc, o, d, tmax, rng);
     float tr = exp(-clamp(depth, 0.0f, 80.0f));
     float3 color = w.horizon.w > 0.0f || a.lit != 0u ? sky(w, unit(float3(d.xy, max(d.z, 0.03f)))) : w.fog.xyz * w.top.w;

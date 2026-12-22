@@ -62,7 +62,7 @@ thread_local! {
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct Job {
-    config: [u32; 68],
+    config: [u32; 76],
     /// The buffers of gpu.rs after the first, which is `config`.
     inputs: [Ptr; 8],
     nodes: Ptr,
@@ -79,7 +79,7 @@ struct Job {
     air: Ptr,
     depth: Ptr,
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 496);
+const _: () = assert!(std::mem::size_of::<Job>() == 528);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -725,8 +725,7 @@ impl Memory {
     }
     fn put(&mut self, bytes: &[u8], what: &str) -> Result<Ptr, String> {
         // Never empty: a kernel may look at the first record of a list before it asks how many there are.
-        let zeros = [0u8; 256];
-        let bytes = if bytes.is_empty() { &zeros[..] } else { bytes };
+        let bytes = if bytes.is_empty() { &[0; 304] } else { bytes };
         let p = self.room(bytes.len(), what)?;
         self.driver.ok(unsafe { (self.driver.upload)(p, bytes.as_ptr().cast(), bytes.len()) }, what)?;
         Ok(p)
@@ -749,13 +748,13 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
     let count = w as usize * h as usize;
-    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 272 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
+    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 304 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
     let (start, told) = (Instant::now(), told());
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
-    let clear = blobs[4].chunks_exact(240).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
+    let clear = blobs[4].chunks_exact(272).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
     let set = |card: &Card| if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR }
         else if !card.driver.cuda || clear || triangles > 100_000 && !card.recent { PLAIN } else { INLINE };
     let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());
@@ -788,7 +787,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         *t = c;
     }
 
-    let mut job = Job { config: [0; 68], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
+    let mut job = Job { config: [0; 76], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
         batch: [0; 4], size: [0; 2], knobs: [0; 2], air: 0, depth: 0 };
     for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
         *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);

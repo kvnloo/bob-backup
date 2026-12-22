@@ -21,7 +21,9 @@ struct RawMat {
     float4 grain;       // xyz direction the piece runs in, w finish (0 or 1 = none, 2 solid, 3 cloth)
     float4 thin;        // xyz its thinnest way across, w lumps of the finish to a unit of length
     uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
+    uint4 maps;         // clearcoat and normal map
     long2 windowFaces;
+    float4 texLow;
 };
 
 struct Mat {
@@ -73,14 +75,16 @@ struct Config {
     uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
     uint4 options;  // seed low, seed high, all opaque, transparent background
     World world;
+    float4 posLow;  // camera position remainder after conversion to float
+    float4 origin;  // world position of the scene origin
 };
 
-struct ImageInfo { uint width, height, offset, length; }; // length with its smaller copies, which follow it
+struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };
 struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
 // squares accumulates the squared lengths of the colour, albedo and normal. The guide w lanes hold
 // the inverse hit count and hit count respectively.
 struct Output { float4 color; float4 albedo; float4 normal; float4 squares; };
-struct Attr { float4 n0, n1, n2; }; // n0.w = bitcast material index, n1.w = bitcast edge index
+struct Attr { float4 n0, n1, n2, plane; }; // n0.w = bitcast material index, n1.w = bitcast edge index
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // radiance pre-divided by pdf
 
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }

@@ -38,6 +38,7 @@ enum { Trace, Prepare, Paint, Filter, Resolve, BloomStart, BloomPass, Finish, Pi
     NSString *source;
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> kernels[PipelineCount];
+    id<MTLBuffer> empty;
     id<MTLBuffer> vertices;
     id<MTLAccelerationStructure> geometry;
 }
@@ -92,6 +93,10 @@ static BobPipelines *pipelines(const char *shader, Error err) {
                 return nil;
             }
         }
+        // Empty inputs share a read-only placeholder large enough for a RawMat
+        // and usable as a zero-area triangle in an empty scene.
+        static const uint8_t zeros[17 * 16] = {};
+        p->empty = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
         cached = p;
         return cached;
     }
@@ -301,7 +306,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (!shader_source || !buffers || !settings || !rgba || !timings)
             return fail(err, @"Invalid Metal bridge arguments");
         memset(timings, 0, sizeof(*timings));
-        if (!buffers[0].bytes || buffers[0].length < 17 * 16)
+        if (!buffers[0].bytes || buffers[0].length < 19 * 16)
             return fail(err, @"Missing Metal scene configuration");
         // Config.frame and Config.counts follow five float4s in Shared.metal.
         uint32_t layout[8];
@@ -310,10 +315,10 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         NSUInteger triangles = layout[7], count = (NSUInteger)f.width * f.height;
         if (!count || count > (1u << 25) || !f.samples || f.samples > (1u << 16))
             return fail(err, @"Invalid Metal resolution or sample count");
-        if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 48 ||
+        if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 64 ||
             buffers[5].length < (NSUInteger)layout[5] * 112 || buffers[6].length < (NSUInteger)layout[6] * 16)
             return fail(err, @"Incomplete Metal triangle, light or emitter data");
-        if (buffers[3].length % 16 || buffers[4].length % (15 * 16) || buffers[7].length % 16 || buffers[8].length % 16)
+        if (buffers[3].length % 16 || buffers[4].length % (17 * 16) || buffers[7].length % 32 || buffers[8].length % 16)
             return fail(err, @"Unaligned Metal edge, material or texture buffer length");
 
         BobPipelines *p = pipelines(shader_source, err);
@@ -340,13 +345,9 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 }
                 if (f.scene) continue;
             }
-            if (blob.length) {
-                f.input[i] = [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
-            } else {
-                // A zero-area triangle builds a legal empty acceleration structure.
-                static const uint8_t zeros[15 * 16] = {};
-                f.input[i] = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
-            }
+            f.input[i] = blob.length
+                ? [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared]
+                : p->empty;
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);
             if (i == 1) {
                 // The GPU builds the acceleration structure while the CPU uploads normals,

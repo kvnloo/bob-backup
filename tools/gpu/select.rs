@@ -25,16 +25,32 @@ pub fn devices() -> String {
     bridge::devices()
 }
 
+static LOST: AtomicBool = AtomicBool::new(false);
+
+/// A precision loss affects one frame. A driver failure rules out the card for the rest.
+pub fn fallback(e: &str) -> bool {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if e == super::gpu::FLAT {
+        if !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!("note: rendering on the CPU, because a part is too small this far from the origin for the GPU");
+        }
+    } else if ASKED.load(Ordering::Relaxed) {
+        return false;
+    } else {
+        LOST.store(true, Ordering::Relaxed);
+        eprintln!("note: rendering on the CPU, because the GPU did not\n  {e}");
+    }
+    true
+}
+
 /// Bob's `render`. If nobody asked for a card, one that fails leaves this picture and the rest to the CPU.
 #[allow(clippy::too_many_arguments)]
 pub fn render(sc: &Scene, parts: &Vec<&Mesh>, gpu: bool, clock: &dyn Fn() -> Real, sum: &mut Rows, moment: usize, last: bool, held: &mut Held) -> Result<Image, String> {
-    static LOST: AtomicBool = AtomicBool::new(false);
-    let gpu = gpu && !LOST.load(Ordering::Relaxed);
-    let image = super::render_on(sc, parts, gpu, clock, sum, moment, last, held);
-    match image {
-        Err(e) if gpu && moment == 0 && !ASKED.load(Ordering::Relaxed) => {
-            LOST.store(true, Ordering::Relaxed);
-            eprintln!("note: rendering on the CPU, because the GPU did not\n  {e}");
+    // Once the CPU has accumulated a shutter sample, it must finish the frame.
+    let gpu = gpu && sum.is_empty() && !LOST.load(Ordering::Relaxed);
+    bridge::MOMENT.set((moment as u32, last));
+    match super::render_on(sc, parts, gpu, clock, sum, moment, last, held) {
+        Err(e) if gpu && moment == 0 && fallback(&e) => {
             super::render_on(sc, parts, false, clock, sum, moment, last, held)
         }
         image => image,
@@ -127,26 +143,4 @@ pub(super) fn turn() -> Option<std::fs::File> {
 /// The card that a process of a shared batch has.
 pub(super) fn shared() -> Option<i32> {
     mark().map(|m| m.0)
-}
-
-/// Whether the GPU renders this moment of a frame. If not, says once why.
-pub(super) fn can(parts: &[&Mesh], moment: usize, last: bool) -> bool {
-    static CPU: AtomicBool = AtomicBool::new(false);
-    static SAID: AtomicBool = AtomicBool::new(false);
-    bridge::MOMENT.set((moment as u32, last));
-    // The moments of a frame are added up in one place, so the first decides for all of them.
-    if moment == 0 {
-        CPU.store(parts.iter().any(|m| flat(m)), Ordering::Relaxed);
-    }
-    let cpu = CPU.load(Ordering::Relaxed);
-    if cpu && !SAID.swap(true, Ordering::Relaxed) {
-        eprintln!("note: rendering on the CPU, because a part is too small this far from the origin for the GPU");
-    }
-    !cpu
-}
-
-/// Whether single precision would flatten the part, as gpu.rs checks.
-fn flat(m: &Mesh) -> bool {
-    let (lo, hi) = super::extent(&m.verts);
-    super::gpu::check_bounds(lo, hi).is_err()
 }
