@@ -1256,6 +1256,9 @@ fn pdf_opaque(m: &Mat, n: V3, wo: V3, wi: V3, lp: (Real, Real, Real), of: (V3, R
     if nl <= rl(0.0) {
         return rl(0.0);
     }
+    if m.lam {
+        return nl / PI;
+    }
     let (pd, ps, pc) = lp;
     let mut p = pd * nl / PI + ps * of.1;
     if pc > rl(0.0) {
