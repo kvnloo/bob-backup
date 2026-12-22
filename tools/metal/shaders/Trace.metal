@@ -419,22 +419,28 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          const device ImageInfo *info [[buffer(7)]],
                          const device float4 *pixels [[buffer(8)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
-                         device Output *outputs [[buffer(10)]],
-                         constant uint4 &job [[buffer(11)]],
-                         device uint *hitCounts [[buffer(12)]],
+                         device float4 *outputs [[buffer(10)]],
+                         constant Job &job [[buffer(11)]],
                          uint2 tid [[thread_position_in_grid]]) {
-    uint2 xy = tid + job.zw;
+    uint2 xy = tid + uint2(job.x, job.y);
     if (any(xy >= cfg.frame.xy)) return;
     uint id = xy.y * cfg.frame.x + xy.x;
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
-    Output sum = {};
-    if (job.x != 0u) sum = outputs[id];
-    uint hits = job.x;
-    if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
+    uint stride = job.guideOffset;
+    float4 color = 0, squares = 0, albedoSum = 0, normalSum = 0;
+    if (job.start) {
+        color = outputs[id];
+        if (stride) {
+            squares = outputs[stride + id];
+            albedoSum = outputs[2 * stride + id];
+            normalSum = outputs[3 * stride + id];
+        }
+    }
     Rng rng;
     rng.init(cfg.options.xy,id);
     float2 halfSize = 0.5f * float2(cfg.frame.xy);
-    for (uint s = job.x; s < job.x + job.y; ++s) {
+    uint end = job.start + job.count;
+    for (uint s = job.start; s < end; ++s) {
         rng.start(s);
         // Centre before adding jitter to retain subpixel precision.
         uint jitterX = rng.draw();
@@ -475,22 +481,31 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         float3 albedo = 0.0f, normal = 0.0f;
         float4 sample = trace_path(sc,o,d,delta,uint4(xy,jitterX,jitterY),disk,rng,albedo,normal);
         if (sample.w == 0.0f) continue;
-        ++hits;
         float3 c = sample.xyz;
         if (!all(isfinite(c))) c = 0.0f;
-        if (!all(isfinite(albedo))) albedo = 0.0f;
-        if (!all(isfinite(normal))) normal = 0.0f;
-        sum.color.xyz += c;
-        sum.squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
-        sum.albedo.xyz += albedo;
-        sum.normal.xyz += normal;
+        color += float4(c, sample.w);
+        if (stride) {
+            if (!all(isfinite(albedo))) albedo = 0.0f;
+            if (!all(isfinite(normal))) normal = 0.0f;
+            squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
+            albedoSum.xyz += albedo;
+            normalSum.xyz += normal;
+        }
     }
-    if (job.x + job.y == cfg.frame.z) {
-        // Average over hits only for straight (unassociated) alpha.
-        sum.albedo.w = 1.0f / float(max(hits, 1u));
-        sum.normal.w = float(hits);
-    } else {
-        if (cfg.options.w != 0u) hitCounts[id] = hits;
+    if (end == cfg.frame.z) {
+        float inv = 1.0f / max(color.w, 1.0f);
+        color.xyz *= inv;
+        if (stride) {
+            albedoSum.xyz *= inv;
+            normalSum.xyz *= inv;
+            float3 means = float3(dot(color.xyz,color.xyz), dot(albedoSum.xyz,albedoSum.xyz), dot(normalSum.xyz,normalSum.xyz));
+            squares.xyz = color.w > 1.0f ? max(squares.xyz * inv - means, 0.0f) * inv : float3(0);
+        }
     }
-    outputs[id] = sum;
+    outputs[id] = color;
+    if (stride) {
+        outputs[stride + id] = squares;
+        outputs[2 * stride + id] = albedoSum;
+        outputs[3 * stride + id] = normalSum;
+    }
 }

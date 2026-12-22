@@ -87,10 +87,11 @@ struct Config {
 
 struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };
 struct Emitter { uint tri; uint cutoff; float lum; uint mat; };
-// squares accumulates the squared lengths of the colour, albedo and normal. The guide w lanes hold
-// the inverse hit count and hit count respectively.
-struct Output { float4 color; float4 albedo; float4 normal; float4 squares; };
-struct Attr { float4 n0, n1, n2, plane; }; // n0.w = bitcast material index, n1.w = bitcast edge index
+struct Job { uint start, count, x, y, guideOffset; };
+struct Attr {
+    float4 n0, n1, n2; // w: material and edge indices (bitcast), scene-space plane distance
+    float4 plane;      // geometric normal and signed distance from the part centre
+};
 struct LightSample { float3 wi; float dist; float3 radiance; float pdf; }; // radiance pre-divided by pdf
 
 inline float max3(float3 v) { return max(max(v.x, v.y), v.z); }

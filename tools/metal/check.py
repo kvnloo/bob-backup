@@ -624,6 +624,14 @@ camera((1,-4,3),(0,0,1),fov=32)
         # Empty geometry and material buffers, with a partial final sample batch.
         fixture("sky", "17x11", 257, "world(color=(0.2,0.3,0.6))\nrender(ground=false,threads=1)\n")
 
+        # A partial final batch must resolve once, with and without denoiser guides.
+        for denoise in ("false", "true"):
+            fixture(f"bloom_{denoise}", "17x11", 65, f"""
+lamp = box(1) | mat("neon",color=(1,0.2,0.1),emission=4)
+camera((1,-3,1),(0,0,0),fov=40)
+render(threads=1,ground=false,bounces=1,bloom=0.4,denoise={denoise})
+""")
+
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
@@ -678,13 +686,16 @@ render(size=(96,64), spp=4, frames=4, fps=12, exposure=0, threads=1)
                                script="k = frame + frames - 4 + fps - 12\n" + script)
             paths = [tmp / f"sequence_{k:04d}.png" for k in range(4)]
             check(result["written"] == list(map(str, paths)), "out-of-order frame list")
-            check(re.search(r"\bas=0(?:\.0+)?ms\b", result["render"]), "unchanged geometry rebuilt")
             frames = [rgb(path, "96x64") for path in paths]
             for k, frame in enumerate(frames):
                 invoke("render", "--gpu", "--frames", "1", "--out", single, "-",
                        script=f"k = {k}\n" + script)
                 check(frame == rgb(single, "96x64"), f"frame {k} differs from independent render")
             check(len(set(frames)) == 4, "stale frame data")
+            sky, _ = invoke("render", "--gpu", "--out", tmp / "empty.png", "--frames", "2",
+                            "--size", "17x11", "--spp", "1", tmp / "sky.pipe")
+            for stats in (result, sky):
+                check(re.search(r"\bas=0(?:\.0+)?ms\b", stats["render"]), stats["render"])
             # A failing stage must stop the others, and the earliest failing frame is reported.
             for path, source, error, count in [
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
