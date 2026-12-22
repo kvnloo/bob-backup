@@ -264,7 +264,7 @@ def main():
             render(scene, "gpu", size, spp, use_default=True)
             check(gpu == rgb(tmp / "gpu.png", size), f"{scene}: Metal repeat differs")
         mae, db = metrics(rgb(tmp / "cpu.png", size), gpu)
-        line = f"{scene.stem:24} MAE {mae:.4g}  PSNR {db:.2f} dB"
+        line = f"{scene.stem:24} {size:>9}  MAE {mae:.4g}  PSNR {db:.2f} dB"
         if benchmark:
             cpu, metal = median(times["cpu"]), median(times["gpu"])
             line += f"  CPU {cpu:.3f}s  Metal {metal:.3f}s  CPU/Metal {cpu/metal:.2f}x"
@@ -390,6 +390,8 @@ world(color=(1,1,1))
 camera((0,-1,1),(0,0,1),fov=25)
 render(threads=1,ground=false,bounces=3,bloom=0,denoise=false)
 """
+        fixture("reflected_bump", "24x16", 4, reflection(2))
+
         def shutter(source):
             scene = tmp / "shutter.pipe"
             scene.write_text(source + "render(shutter=1)\n")
@@ -754,6 +756,9 @@ render(size=(96,64), spp=4, frames=4, fps=12, exposure=0, threads=1)
                         still.write_text(scene.read_text() + "\nrender(shutter=0)\n")
                         scene = still
                     compare(scene, "257x157", 12)
+                    if scene.stem == "kit_real":
+                        # Exercise the smaller bump footprint at 16:9 as well.
+                        compare(scene, "384x216", 12)
             print(f"PASS {len(examples)-skipped} examples at 257x157, 12 spp ({skipped} skipped)")
 
         if args.benchmark:

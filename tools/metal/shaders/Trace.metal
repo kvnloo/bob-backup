@@ -7,11 +7,11 @@ inline float3 limit_energy(float3 v, float cap) {
 
 // Evaluate patterns in the original frame, then return shading directions to world space.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, float3 local, thread float3 &n,
-                       uint tri, float3 d, float fp, float pix) {
+                       uint tri, float3 d, float fp, float pix, float footprint) {
     bool rest = raw.detail.x != 0.0f;
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
-    if (!rest && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
+    if (!rest && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, footprint, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
     const device float4 *v = sc.vertices + 3u * tri;
     const device float4 *r = sc.edges + 3u * (as_type<uint>(sc.attrs[tri].n1.w) & 0x7fffffffu);
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
@@ -33,7 +33,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             sheet.v = unit_or_z(turn < 0.0f ? -v : v);
         }
     }
-    if (!rest) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
+    if (!rest) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, footprint, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
     float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
@@ -41,7 +41,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     sheet.v = to * (from * sheet.v);
     float3 restLocal = a + r1*uv.x + r2*uv.y;
     float3 restDir = to * (from * d);
-    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, restLocal, n, restDir, float4(restDir.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, float3(0));
+    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, restLocal, n, restDir, float4(restDir.xy,0,1e-9f), fp, footprint, sc.info, sc.pixels, sheet, float3(0));
     n = transpose(from) * (transpose(to) * n);
     if (raw.images.w) m.bt = transpose(from) * (transpose(to) * m.bt);
     return m;
@@ -81,7 +81,7 @@ inline LightSample emissive_sample(const thread Scene &sc, const thread Hit &s, 
     float3 le = raw.emission.xyz;
     if (raw.images.x || raw.pattern.x == SH_WINDOWS || (raw.pattern.x != 0.0f && raw.emission.w > 0.0f)) {
         float3 n = ng;
-        le = material_at(sc, raw, v[0].xyz + offset, (v[0].xyz - raw.tex.xyz) + offset, n, e.tri, wi, 1000.0f, 0.0f).emit;
+        le = material_at(sc, raw, v[0].xyz + offset, (v[0].xyz - raw.tex.xyz) + offset, n, e.tri, wi, 1000.0f, 0.0f, 0.0f).emit;
         if (all(le == 0.0f)) return {};
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
@@ -386,11 +386,12 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
                 view = ripple_view(cfg, path.screen, path.disk, d);
             }
         }
+        float footprint = blur > 0.0f || (opaque && !guide) ? travel * cfg.params.z * (1.0f + 30.0f * blur) : 0.0f;
         if (ground) {
             Sheet sheet = {};
-            m = eval_material(raw, point, local, pattern, n, d, view, fp, sc.info, sc.pixels, sheet, cfg.origin.xyz, ground);
+            m = eval_material(raw, point, local, pattern, n, d, view, fp, footprint, sc.info, sc.pixels, sheet, cfg.origin.xyz, ground);
         } else {
-            m = material_at(sc, raw, point, local, n, s.tri, d, fp, travel * cfg.params.z);
+            m = material_at(sc, raw, point, local, n, s.tri, d, fp, travel * cfg.params.z, footprint);
         }
 #ifdef BOB_FUR
         m.strand = false;

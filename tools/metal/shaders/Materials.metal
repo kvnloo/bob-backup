@@ -270,6 +270,7 @@ inline float mat_windows(const device RawMat &m, float3 p, float3 n, float3 d, f
 // Bob repeats each photo tile but clamps bilinear taps at that tile's border.
 // ImageInfo.offset is a pixel offset, so a photo and the HDRI can share a buffer.
 inline float3 mat_texel(ImageInfo im, float2 uv, const device float4 *pixels) {
+    if (im.width == 1 && im.height == 1) return pixels[im.offset].xyz;
     uint2 size(im.width, im.height);
     float2 xy = float2(fract(uv.x), 1.0f - fract(uv.y)) * float2(size);
     float2 pos = clamp(xy - 0.5f, 0.0f, max(float2(size) - 1.001f, 0.0f));
@@ -415,7 +416,7 @@ inline float4 ripple_view(constant Config &cfg, uint4 screen, uint2 disk, float3
 
 // Patterns use the part centre or ground anchor. Photos retain their world-space phase.
 inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, float3 p, thread float3 &n,
-                         float3 d, float4 view, float fp, const device ImageInfo *info,
+                         float3 d, float4 view, float fp, float footprint, const device ImageInfo *info,
                          const device float4 *pixels, thread const Sheet &sheet, float3 origin, constant Ground *ground = nullptr) {
     Mat out;
     out.base = m.color.xyz;
@@ -593,14 +594,57 @@ inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, float3
     out.clearcoat = saturate(coat > 0u ? lum(LOOK(coat, float3(0.0f))) : m.finish.x);
     if (tilt > 0u || (m.images.z > 0 && bump != 0.0f)) {
         float3 t = sheet.u, b = sheet.v;
-        if (!laid) onb(n, t, b);
         // Slopes along the tangents: of a normal map (OpenGL style, v up), or of the heights.
-        float3 c = LOOK(tilt > 0u ? tilt : m.images.z, float3(0.0f));
         if (tilt > 0u) {
+            if (!laid) onb(n, t, b);
+            float3 c = LOOK(tilt, float3(0.0f));
             n = unit(n - (t*(0.5f - c.x) + b*(0.5f - c.y)) * ((bump > 0.0f ? bump : 1.0f) / max(c.z - 0.5f, 1e-3f)));
-        } else {
-            float h = lum(c), dx = lum(LOOK(m.images.z, t)) - h, dy = lum(LOOK(m.images.z, b)) - h;
+        } else if (laid) {
+            float h = lum(LOOK(m.images.z, float3(0.0f))), dx = lum(LOOK(m.images.z, t)) - h, dy = lum(LOOK(m.images.z, b)) - h;
             n = unit(n - (t*dx + b*dy)*bump);
+        } else {
+            ImageInfo im = info[m.images.z-1];
+            float stepSize = m.maps.z != 0u ? max(1.0f, footprint * float(im.width) / tile) : 1.0f;
+            if (stepSize >= 2.0f && ((im.width | im.height) & 1u) == 0) {
+                // Sum the preceding level sizes without a divergent loop.
+                uint level = min(ctz(im.width | im.height), (as_type<uint>(stepSize) >> 23) - 127u);
+                uint area = im.width * im.height;
+                im.width >>= level;
+                im.height >>= level;
+                im.offset += area + (area - 4u * im.width * im.height) / 3u;
+                float4 q = float4(uv.xy, uv.yz * im.aspect) + im.phase;
+                float3 g = 0.0f;
+                float e = 0.0f;
+                if (weight.x > 1e-3f) {
+                    float3 a = mat_texel(im, q.yw, pixels) * weight.x;
+                    g.yz += a.xy;
+                    e += a.z;
+                }
+                if (weight.y > 1e-3f) {
+                    float3 a = mat_texel(im, q.xw, pixels) * weight.y;
+                    g.xz += a.xy;
+                    e += a.z;
+                }
+                if (weight.z > 1e-3f) {
+                    float3 a = mat_texel(im, q.xz, pixels) * weight.z;
+                    g.xy += a.xy;
+                    e += a.z;
+                }
+                float inv = 1.0f / (weight.x + weight.y + weight.z);
+                g *= inv;
+                g -= n * dot(n, g);
+                float variance = max(0.0f, e * inv - dot(g, g)) * bump * bump;
+                float alpha = out.rough * out.rough;
+                out.rough = sqrt(sqrt(alpha * alpha + variance));
+                n = unit(n - g * bump);
+            } else {
+                onb(n, t, b);
+                float stepUV = stepSize / float(im.width);
+                float h = lum(mat_photo(im, pixels, uv, weight));
+                float dx = lum(mat_photo(im, pixels, uv + t*stepUV, weight)) - h;
+                float dy = lum(mat_photo(im, pixels, uv + b*stepUV, weight)) - h;
+                n = unit(n - (t*dx + b*dy)*(bump / stepSize));
+            }
         }
     }
 #undef LOOK

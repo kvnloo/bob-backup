@@ -725,6 +725,9 @@ pub(super) fn render(
             (anchor.mul(Real(if m.tscale.get() < 0.0 { 1.0 } else { m.tscale.get().recip() })), axes)
         };
         let mut raw = material(m, tex, origin, axes);
+        if m.ti[2] != 0 && ctx.imgs.get(m.ti[2] as usize - 1).is_some_and(|im| im.slopes) {
+            raw.maps[2] = 1;
+        }
         for id in raw.images[..3].iter_mut().chain(&mut raw.maps[..2]) {
             if *id == 0 { continue; }
             let i = *id as usize - 1;

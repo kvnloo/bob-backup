@@ -15,7 +15,7 @@ namespace {  // so that nothing is kept but the entries below
 struct Sheet;
 
 CALLED Mat eval_material(const device RawMat &m, float3 pw, float3 local, float3 p, thread float3 &n,
-                         float3 d, float4 view, float fp, const device ImageInfo *info,
+                         float3 d, float4 view, float fp, float footprint, const device ImageInfo *info,
                          const device float4 *pixels, thread const Sheet &sheet, float3 origin, constant Ground *ground);
 #ifdef BOB_INLINE
 struct Scene;
