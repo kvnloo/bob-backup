@@ -14,6 +14,21 @@ inline uint scramble(uint v, uint seed) {
     return v ^ (v * 0x8d22f6e6u);
 }
 
+inline uint cutoff(const device Emitter &e) { return e.cutoff; }
+inline uint cutoff(const device float4 &pixel) { return as_type<uint>(pixel.w); }
+
+// First inclusive cutoff covering the draw, for both mesh lights and HDR pixels.
+template<typename T>
+inline uint sample_cdf(const device T *items, uint count, uint draw) {
+    uint lo = 0, hi = count - 1;
+    while (lo < hi) {
+        uint mid = lo + ((hi - lo) >> 1);
+        if (cutoff(items[mid]) < draw) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 struct Rng {
     ulong state, inc, initial;
     uint key, idx, dim, next;
@@ -30,7 +45,7 @@ struct Rng {
         idx = reverse_bits(sampleIndex);
         dim = 0u;
     }
-    float f() {
+    uint draw() {
         uint u;
         if (dim < 24u) {
             uint d = dim++;
@@ -55,7 +70,10 @@ struct Rng {
             uint r = uint(old >> 59);
             u = (x >> r) | (x << ((32u - r) & 31u));
         }
-        return min(float(u) * 0x1p-32f, 0x1.fffffep-1f);
+        return u;
+    }
+    float f() {
+        return min(float(draw()) * 0x1p-32f, 0x1.fffffep-1f);
     }
     float2 pair() {
         float x = f();
