@@ -511,32 +511,44 @@ fn load_images(sc: &mut Scene) -> Result<(), String> {
         sc.tex.put(st(&sc.world.hdri));
     }
     let mut color = [false; 256];
+    let mut bump = [false; 256];
     if sc.tex.len() > 1 {
         let ground = &sc.render.ground_mat;
         color[ground.ti[0] as usize] = true;
+        bump[ground.ti[2] as usize] = sc.render.ground && !sc.render.transparent && ground.bump != rl(0.0);
         for (_, m) in &sc.parts {
             color[m.mat.ti[0] as usize] = true;
+            if m.mat.bump != rl(0.0) {
+                bump[m.mat.ti[2] as usize] = true;
+            }
         }
     }
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
             let srgb = i < 255 && *color.at(i.plus(1));
+            let slopes = !small && sc.render.bounces > 0 && i < 255 && *bump.at(i.plus(1));
             if cached {
                 // A shutter sample can change how a picture is used without changing its path.
-                let im = sc.images.at(i);
+                let im = sc.images.at_mut(i);
                 if im.srgb.is_none() || im.srgb == Some(srgb) {
+                    if slopes && !im.slopes {
+                        render::bump_mips(&mut im.px, im.w, im.h);
+                        im.slopes = true;
+                    }
                     continue;
                 }
             }
             let d = std::fs::read(f).map_err(|e| cat!("can't read the picture ", f, w!(": "), &e))?;
             let png = d.starts_with(b"\x89PNG");
-            let got = if png { decode_png(&d, srgb) } else { decode_hdr(&d) };
+            let got = if png { decode_png(&d, srgb) } else { decode_hdr(&d, slopes) };
             let Some((w, h, px)) = got else {
                 return Err(cat!("can't read the picture ", f, ": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)"));
             };
-            let mut im = Img { w, h, px, srgb: if png { Some(srgb) } else { None } };
+            let mut im = Img { w, h, px, slopes, srgb: if png { Some(srgb) } else { None } };
             if small {
                 shrink(&mut im);
+            } else if slopes {
+                render::bump_mips(&mut im.px, w, h);
             }
             if cached { *sc.images.at_mut(i) = im; } else { sc.images.put(im); }
         }
@@ -546,7 +558,7 @@ fn load_images(sc: &mut Scene) -> Result<(), String> {
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
 #[inline(never)]
-fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+fn decode_hdr(b: &[u8], slopes: bool) -> Option<(usize, usize, Vec<V3>)> {
     let g = |i: usize| byte(b, i);
     let mut i = 2usize;
     // The resolution line follows the blank line that ends the header.
@@ -572,10 +584,11 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
         return None;
     }
-    let mut px: Vec<V3> = room(w.times(h));
+    let n = w.times(h);
+    let mut px: Vec<V3> = room(if slopes && (w | h) & 1 == 0 { n.plus(n / 3) } else { n });
     // One scanline, channel by channel.
     let mut sl = filled(w.times(4), 0usize);
-    while px.len() < w.times(h) {
+    while px.len() < n {
         if i > b.len() {
             return None;
         }
@@ -636,10 +649,11 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if again {
         // The moments of one frame share the pictures, which take long to read.
         let same = it.time[0].floor() == at.floor();
+        let uv = it.scene.uv_maps();
         let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
         eval_loaded(it, src, o, at, n, fps).map_err(|e| cat!(w!("frame "), at.to_usize(), w!(": "), e))?;
         let sc = &mut it.scene;
-        if same && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
+        if same && uv == sc.uv_maps() && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
             sc.tex = tex;
             sc.images = images;
         }

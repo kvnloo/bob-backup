@@ -17,6 +17,7 @@ pub struct Img {
     /// Row by row; smaller copies of the picture may follow (see `shrink`).
     pub px: Vec<V3>,
     pub srgb: Option<bool>, // PNG colour conversion, or None for linear HDR.
+    pub slopes: bool, // Smaller levels store bump slopes instead of colours.
 }
 
 #[derive(Drop, Debug)]

@@ -325,11 +325,22 @@ render(threads=1,ground=false,bounces=1,denoise=false,bloom=0,exposure=1)
         row = bytes([2, 2, 0, 8, 8] + [255, 0] * 4 + [136, 32, 136, 16, 136, 129])
         hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n" + row * 4)
 
+        def reflection(strength):
+            return f"""
+mirror = box(4,1,4,at=(0,0.5,0)) | mat("chrome",roughness=0.1)
+wall = box(6,1,6,at=(0,-3,0)) | mat("steel",bump_tex="{hdr}",texture="{hdr}",tscale=0.1,bump={strength})
+world(color=(1,1,1))
+camera((0,-1,1),(0,0,1),fov=25)
+render(threads=1,ground=false,bounces=3,bloom=0,denoise=false)
+"""
         def shutter(source):
             scene = tmp / "shutter.pipe"
             scene.write_text(source + "render(shutter=1)\n")
             render(scene, "cpu", "24x16", 4)
             return rgb(tmp / "cpu.png", "24x16")
+
+        # Both shutter samples see strength 2, even if the cached frame started at zero.
+        check(shutter(reflection(2)) == shutter(reflection("clamp(t*1000,0,2)")), "stale bump filtering during motion blur")
 
         # Same paths, but a data map becomes a colour texture before the first sample.
         gray = tmp / "gray.png"
