@@ -49,22 +49,23 @@ struct Light {
     float4 pos;       // w type 0 point, 1 spot, 2 area, 3 sun
     float4 dir;       // w area width
     float4 tangent;   // w radius
-    float4 bitangent; // w cos_max
+    float4 bitangent; // w sun cap (1 - cos_max)
     float4 color;     // w power
     float4 le;        // w camera
-    float4 shape;     // spot squared chord, inverse falloff width, area height, softbox or window
+    float4 shape;     // spot squared chord, inverse falloff width, area height, softbox/window or sun PDF
 };
 
 struct World {
     float4 top;       // w strength
     float4 horizon;   // w physical
     float4 bottom;    // w fog density
-    float4 sun;       // xyz sun_dir, w sun_strength
+    float4 sun;       // xyz sun_dir, w physical sky scale
     float4 glow;      // w glow_height
-    float4 fog;       // xyz fog_color, w fog_height
+    float4 fog;       // xyz fog radiance, w fog_height
     float4 hdri;      // x rotation radians; studio sweep: y and z middle, w radius (0 = none)
     float4 room;      // xyz the way to the window of a photo's studio, 0 = no room
-    uint4 image;      // width (0 = no HDRI), height, pixel offset, pixel count
+    float4 indirect;  // short-path sky transmission
+    uint4 image;      // width (0 = no HDRI), height, pixel offset, PDF scale (bitcast)
 };
 
 struct Config {

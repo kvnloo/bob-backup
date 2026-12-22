@@ -62,7 +62,7 @@ thread_local! {
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
 struct Job {
-    config: [u32; 76],
+    config: [u32; 80],
     /// The buffers of gpu.rs after the first, which is `config`.
     inputs: [Ptr; 8],
     nodes: Ptr,
@@ -79,7 +79,7 @@ struct Job {
     air: Ptr,
     depth: Ptr,
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 528);
+const _: () = assert!(std::mem::size_of::<Job>() == 544);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -748,7 +748,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
     let count = w as usize * h as usize;
-    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 304 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
+    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[0].len() != 320 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
     let (start, told) = (Instant::now(), told());
@@ -787,7 +787,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         *t = c;
     }
 
-    let mut job = Job { config: [0; 76], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
+    let mut job = Job { config: [0; 80], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
         batch: [0; 4], size: [0; 2], knobs: [0; 2], air: 0, depth: 0 };
     for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
         *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);

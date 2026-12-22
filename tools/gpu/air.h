@@ -134,7 +134,7 @@ inline void air_fog(const thread Scene &sc, float3 o, float3 d, float tmax, bool
     if (a.low > 0.0f) depth += sweep(a, world, d, tmax);
     if (a.lit != 0u && first) radiance += beta * halo(sc, o, d, tmax, rng);
     float tr = exp(-clamp(depth, 0.0f, 80.0f));
-    float3 color = w.horizon.w > 0.0f || a.lit != 0u ? sky(w, unit(float3(d.xy, max(d.z, 0.03f)))) : w.fog.xyz * w.top.w;
+    float3 color = w.horizon.w > 0.0f || a.lit != 0u ? sky(w, unit(float3(d.xy, max(d.z, 0.03f)))) : w.fog.xyz;
     radiance += beta * color * (1.0f - tr);
     beta *= tr < 1e-4f ? 0.0f : tr;
 }

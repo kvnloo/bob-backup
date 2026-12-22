@@ -37,7 +37,7 @@ struct Config {
     frame: U4,
     counts: U4,
     options: U4,
-    world: [F4; 8],
+    world: [F4; 9],
     image: U4,
     pos_low: F4,
     origin: F4,
@@ -92,7 +92,7 @@ struct Timings {
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Config>() == 19 * 16);
+    assert!(std::mem::size_of::<Config>() == 20 * 16);
     assert!(std::mem::size_of::<RawMat>() == 19 * 16);
     assert!(std::mem::size_of::<ImageInfo>() == 32);
     assert!(std::mem::size_of::<Emitter>() == 16);
@@ -258,6 +258,9 @@ fn material(m: &Material, tex: Place, origin: V3, photo_axes: u32) -> RawMat {
 }
 
 fn light(l: &RLight, origin: V3) -> [F4; 7] {
+    // Bob has already collapsed sub-threshold sun disks to delta lights.
+    let cap = 1.0 - l.cos_max.get();
+    let pdf = if cap > 0.0 { (std::f64::consts::TAU * cap).recip() as f32 } else { 0.0 };
     // Squared chord length is 2(1 - cos). Narrow cones lose their width in f32 cosine space.
     let outer = 2.0 * (1.0 - l.cos_out.get());
     let falloff = 0.5 / (l.cos_in.get() - l.cos_out.get()).max(1e-6);
@@ -265,10 +268,10 @@ fn light(l: &RLight, origin: V3) -> [F4; 7] {
         xyz(l.pos.sub(origin), l.kind as f32),
         xyz(l.dir, l.size.to_f32()),
         xyz(l.t, sampled(l.radius)),
-        xyz(l.b, l.cos_max.to_f32()),
+        xyz(l.b, cap as f32),
         xyz(l.color, l.power.to_f32()),
         xyz(l.le, if l.camera { 1.0 } else { 0.0 }),
-        [outer as f32, falloff as f32, l.size2.to_f32(), f32::from(l.soft)],
+        [outer as f32, falloff as f32, l.size2.to_f32(), if l.kind == 3 { pdf } else { f32::from(l.soft) }],
     ]
 }
 
@@ -613,6 +616,13 @@ pub(super) fn render(
     let world = ctx.world;
     // Drop full turns before rounding away the fractional rotation.
     let rotation = (ctx.env.rot.get() % std::f64::consts::TAU) as f32;
+    let sun_z = world.sun_dir.z;
+    let sky_scale = 4.0 * world.sun_strength * world.strength * super::smooth_step(Real(-0.12), Real(0.0), sun_z);
+    let indirect = if world.physical.get() > 0.0 {
+        super::sky_tr(world, sun_z, Real(0.15)).mul(Real(0.2))
+    } else {
+        V3::zero()
+    };
     let (ground_z, ground_id, ground_opaque) = ctx.ground.map_or((0.0, u32::MAX, false), |(z, id)| {
         ((z - origin.z).to_f32(), id as u32, ctx.opaque[id])
     });
@@ -632,11 +642,12 @@ pub(super) fn render(
             xyz(world.top, world.strength.to_f32()),
             xyz(world.horizon, world.physical.to_f32()),
             xyz(world.bottom, world.fog.to_f32()),
-            xyz(world.sun_dir, world.sun_strength.to_f32()),
+            xyz(world.sun_dir, sky_scale.to_f32()),
             xyz(world.glow, world.glow_height.to_f32()),
-            xyz(world.fog_color, world.fog_height.to_f32()),
+            xyz(world.fog_color.mul(world.strength), world.fog_height.to_f32()),
             [rotation, (world.sweep.x - origin.x).to_f32(), (world.sweep.y - origin.y).to_f32(), world.sweep.z.to_f32()],
             xyz(world.room, 0.0),
+            xyz(indirect, 0.0),
         ],
         image: hdri,
         pos_low: low(pos),

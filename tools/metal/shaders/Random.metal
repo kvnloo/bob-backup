@@ -29,6 +29,8 @@ inline uint sample_cdf(const device T *items, uint count, uint draw) {
     return lo;
 }
 
+constant uint SOBOL_DIMS = 24u;
+
 struct Rng {
     ulong state, inc, initial;
     uint key, idx, dim, next;
@@ -47,7 +49,7 @@ struct Rng {
     }
     uint draw() {
         uint u;
-        if (dim < 24u) {
+        if (dim < SOBOL_DIMS) {
             uint d = dim++;
             if (d & 1u) {
                 u = next;
@@ -75,7 +77,12 @@ struct Rng {
     float f() {
         return min(float(draw()) * 0x1p-32f, 0x1.fffffep-1f);
     }
-    float2 pair() {
+    float2 pair(bool discard = false) {
+        // Only a whole Sobol pair can be skipped without updating next or PCG.
+        if (discard && dim < SOBOL_DIMS && !(dim & 1u)) {
+            dim += 2;
+            return 0.0f;
+        }
         float x = f();
         return float2(x, f());
     }

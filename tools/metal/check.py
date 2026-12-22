@@ -345,6 +345,23 @@ render(threads=1,ground=false,bounces=1,denoise=false,bloom=0,exposure=1)
                 f"render(threads=1,{options}bounces=1,bloom=0,denoise=false)",
             )))
 
+        # Isolate single scattering when transmittance rounds to one.
+        fixture("thin_fog", "16x12", 1, """
+wall = box(4,1,4,at=(0,0.5,0))
+world(color=(0,0,0),fog=1e-8,fog_color=(1,0.5,0.1),strength=1e7)
+camera((0,-1,0),(0,0,0),fov=45)
+render(threads=1,ground=false,bounces=0,bloom=0,denoise=false)
+""")
+
+        fixture("height_fog", "20x14", 1, """
+marker = box(1,1,1,at=(4,4,0.5))
+ground(color=(0.2,0.3,1))
+sun((0.2,0.3,-1),angle=0,strength=3)
+world(color=(0,0,0),fog=2000,fog_height=0.0001,fog_color=(1,0,0))
+camera((0,-0.1,1),(0,0,0),fov=20)
+render(threads=1,bounces=1,bloom=0,denoise=false)
+""")
+
         # A striped RGBE map makes lost rotation visible in the sky and its lighting.
         hdr = tmp / "stripes.hdr"
         row = bytes([2, 2, 0, 8, 8] + [255, 0] * 4 + [136, 32, 136, 16, 136, 129])
@@ -509,6 +526,9 @@ render(threads=1,bounces={bounces},bloom=0,denoise={denoise})
         boundary("tiny_aperture", '"plastic"', denoise="false", aperture=1e-50)
         boundary("tiny_sampling", '"steel",roughness=0.3,dirt=1e-50,transmission=1e-50,subsurface=1e-50,clearcoat=1e-50',
                  denoise="false", extra_light='light("point",at=(-3,-2,4),radius=1e-50,power=10)')
+        # Alpha shifts the sun's draws by one dimension on the ball but not the ground.
+        boundary("delta_sun", '"steel",alpha=0.9,aniso=0.95,clearcoat=0.6',
+                 denoise="false", extra_light='sun((0.2,0.3,-1),angle=0,strength=1)')
 
         # A single crossing isolates the shadow cutoff and absorption on exit.
         for name, material, strength in [("shadow_cutoff", "alpha=0.999", 1000), ("absorbing_shadow", glass, 3)]:
