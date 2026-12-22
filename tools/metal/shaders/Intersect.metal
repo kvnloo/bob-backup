@@ -85,7 +85,11 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
             }
             s.t = advance + h.distance;
             s.p = origin + d * h.distance;
-            s.front = dot(ng,d) < 0.0f;
+            float slope = dot(ng, d);
+            // Refine on the original plane without moving a grazing hit far along the ray.
+            float residual = at.n2.w - dot(ng, s.p);
+            if (abs(slope) > 1e-5f && abs(residual) < abs(slope) * s.t) s.p += d * (residual / slope);
+            s.front = slope < 0.0f;
             s.ng = s.front ? ng : -ng;
             if (dot(n,s.ng) < 0.0f) n = -n;
             float cv = -dot(n,d);
@@ -104,7 +108,13 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
     return true;
 }
 
-inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT, uint source) {
+inline bool same_face(const thread Scene &sc, uint source, uint tri) {
+    if (source == 0xffffffffu) return false;
+    const device Attr &a = sc.attrs[source], &b = sc.attrs[tri];
+    return source == tri || (as_type<uint>(a.n0.w) == as_type<uint>(b.n0.w) && all(a.plane == b.plane));
+}
+
+inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT, uint source, uint target) {
     if (sc.cfg->world.indirect.w != 0.0f && floor_distance(*sc.cfg, o, d, maxT) < maxT) return 0.0f;
     float lo = 1e-7f;
     if (sc.cfg->counts.w == 0u || maxT <= lo) return 1.0f;
@@ -115,9 +125,8 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT,
         isect.accept_any_intersection(true);
         auto h = isect.intersect(ray(o, d, lo, maxT), sc.geometry);
         if (h.type == intersection_type::none) return 1.0f;
-        if (h.primitive_id != source) return 0.0f;
-        // A wide triangle can shadow itself. Restart in distance order
-        // so skipping it cannot hide a closer blocker.
+        if (h.primitive_id != target && !same_face(sc, source, h.primitive_id)) return 0.0f;
+        // A rounded hit on either endpoint must not hide a closer blocker.
         isect.accept_any_intersection(false);
     }
     float3 tr = 1.0f;
@@ -128,7 +137,7 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT,
         if (h.type == intersection_type::none) return tr;
         lo = as_type<float>(as_type<uint>(h.distance) + 1u); // next positive float
         uint tri = h.primitive_id;
-        if (tri == source) continue;
+        if (tri == target || same_face(sc, source, tri)) continue;
         const device RawMat &m = sc.materials[as_type<uint>(sc.attrs[tri].n0.w)];
         if (m.color.w == 0.0f) continue;
         float tm = m.medium.w;

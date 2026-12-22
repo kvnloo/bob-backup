@@ -549,7 +549,7 @@ pub(super) fn render(
         let plane = t.p0.sub(ctx.tex[a.mat as usize].0).dot(ng);
         attrs.push([
             xyz(a.n0, f32::from_bits(a.mat)), xyz(a.n1, f32::from_bits(a.edge)),
-            xyz(a.n2, 0.0), xyz(ng, plane.to_f32()),
+            xyz(a.n2, t.p0.sub(origin).dot(ng).to_f32()), xyz(ng, plane.to_f32()),
         ]);
     }
     let lights: Vec<_> = ctx.lights.iter().map(|l| light(l, origin)).collect();

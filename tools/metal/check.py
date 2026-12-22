@@ -407,6 +407,13 @@ render(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=0)
             'lamp = box(0.03125,0.03125,0.0625,at=(0.0625,-65536.03125,0)) | mat("neon",color=(1,0.5,0.2),shader="checker",scale=60,lit=1e-50,emission=30)',
         )
 
+        # The shadow offset puts the emitter inside the segment only at the rim.
+        direct("emitter_endpoint", '(0,-0.5,0),(0,0,0),fov=0.05',
+            'wall = box(2,1,2,at=(0,0.5,0))',
+            'lamp = box(1,0.1,1,at=(0,-1.0502,0)) | mat("neon",emission=8)',
+            size="20x14",
+        )
+
         # Exercise repeated scattering without denoising away differences.
         fixture("rough_glass", "48x32", 4, """
 ball = sphere(1, segs=24, rings=16, at=(0,0,1)) | mat("glass", roughness=1)
@@ -427,7 +434,7 @@ camera((1,-4,4),(0,0,0),fov=36)
         )
         # A wide face must receive the blocker's shadow without shadowing itself.
         direct("wide_wall", '(0,-1,0),(0,0,0),fov=20',
-            'wall = box(131072,1,131072,at=(0,0.5,0)) | rot(0,0,31,origin=(0,0,0))',
+            'wall = box(131072,1,131072,at=(0,0.5,0)) | rot(0,0,45,origin=(0,0,0))',
             'shade = box(0.13,0.05,1,at=(0.38,-0.4,0))',
             'sun((-1,1,0),angle=0,strength=3)',
         )
