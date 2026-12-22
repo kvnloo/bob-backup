@@ -54,10 +54,10 @@ inline float3 fresnel_metal(float c, float3 reflectivity, float3 g) {
     return 0.5f * rs * (1.0f + (t3 - t4) / max(t3 + t4, 1e-30f));
 }
 
-inline void brush_frame(float3 n, float2 bt, thread float3 &t, thread float3 &b) {
+inline void brush_frame(float3 n, float3 bt, thread float3 &t, thread float3 &b) {
     float3 c = float3(-n.y, n.x, 0.0f);
     c.x += 0.3f * max(1.0f - length(c) * 5.0f, 0.0f);
-    float3 projected = float3(bt, 0.0f) - n * dot(bt, n.xy);
+    float3 projected = bt - n * dot(bt, n);
     if (dot(projected, projected) > 1e-18f) c = projected;
     c -= n * dot(c, n);
     if (dot(c, c) < 1e-18f) {

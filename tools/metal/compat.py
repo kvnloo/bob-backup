@@ -143,7 +143,7 @@ fn bob_usage()""")
         hook("clock: &dyn Fn() -> Real", r"metal: bool, \g<0>", prefix="")
         hook("held: &mut Held) -> Image", "held: &mut Held) -> Result<Image, String>", prefix="")
         hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && last && moment == 0;\n    let mut metal_bounds = Vec::new();")
-        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { metal_bounds.push(if bent { extent(&m.verts) } else { (plo, phi) }); }")
+        sub(r"^[ \t]*pieces\([^;]+;", r"\g<0>\n        if metal { metal_bounds.resize(mats.len(), if bent { extent(&m.verts) } else { (plo, phi) }); }")
         binding(r"\w+", lambda head, build: head + """if metal
         && !(rs.photo && sc.camera.focus <= rl(0.0) && rs.frames <= rl(1.0))
         && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {
