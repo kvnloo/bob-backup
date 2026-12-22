@@ -13,9 +13,9 @@ inline float3x3 triangle_frame(float3 e1, float3 e2) {
 
 // Evaluate patterns in the original frame, then return shading directions to world space.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, float3 local, thread float3 &n,
-                       uint tri, float3 d, float fp) {
+                       uint tri, float3 d, float fp, float footprint) {
     uint rest = as_type<uint>(raw.detail.x);
-    if (rest == 0u) return eval_material(raw, p, local, local, n, float4(d.xy,0,1e-9f), fp, sc.info, sc.pixels);
+    if (rest == 0u) return eval_material(raw, p, local, local, n, float4(d.xy,0,1e-9f), fp, footprint, sc.info, sc.pixels);
     const device float4 *v = sc.vertices + 3u * tri;
     const device float4 *r = sc.edges + (3u * as_type<uint>(sc.attrs[tri].n1.w) + rest);
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
@@ -26,7 +26,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
     float3 restLocal = a + r1*uv.x + r2*uv.y;
-    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, restLocal, n, float4((to * (from * d)).xy,0,1e-9f), fp, sc.info, sc.pixels);
+    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, restLocal, n, float4((to * (from * d)).xy,0,1e-9f), fp, footprint, sc.info, sc.pixels);
     n = transpose(from) * (transpose(to) * n);
     if (raw.images.w) m.bt = transpose(from) * (transpose(to) * m.bt);
     return m;
@@ -66,7 +66,7 @@ inline LightSample emissive_sample(const thread Scene &sc, const thread Hit &s, 
     float3 le = raw.emission.xyz;
     if (raw.images.x || raw.pattern.x == SH_WINDOWS || (raw.pattern.x != 0.0f && raw.emission.w > 0.0f)) {
         float3 n = ng;
-        le = material_at(sc, raw, v[0].xyz + offset, (v[0].xyz - raw.tex.xyz) + offset, n, e.tri, ng, 0.0f).emit;
+        le = material_at(sc, raw, v[0].xyz + offset, (v[0].xyz - raw.tex.xyz) + offset, n, e.tri, ng, 0.0f, 0.0f).emit;
         if (all(le == 0.0f)) return {};
     }
     return {wi, dist * (1.0f - 1e-5f), le / pdf, pdf};
@@ -244,6 +244,7 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
             }
             float3 n = s.n;
             float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
+            float footprint = blur > 0.0f || (opaque && !guide) ? travel * cfg.params.z * (1.0f + 30.0f * blur) : 0.0f;
             float3 local = point - raw.tex.xyz;
             if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
                 // Add short ray displacements in part space before world rounding loses them.
@@ -277,8 +278,8 @@ __attribute__((noinline)) float4 trace_path(const thread Scene &sc, float3 o, fl
                     view = ripple_view(cfg, screen, disk, d);
                 }
             }
-            Mat m = as_type<uint>(raw.detail.x) != 0u ? material_at(sc, raw, point, local, n, s.tri, d, fp)
-                : eval_material(raw, point, local, pattern, n, view, fp, sc.info, sc.pixels, ground);
+            Mat m = as_type<uint>(raw.detail.x) != 0u ? material_at(sc, raw, point, local, n, s.tri, d, fp, footprint)
+                : eval_material(raw, point, local, pattern, n, view, fp, footprint, sc.info, sc.pixels, ground);
             if (blur > 0.0f && m.transmission <= 0.0f) {
                 m.rough = max(m.rough,blur);
                 m.cc_a = max(m.cc_a,blur*blur);
