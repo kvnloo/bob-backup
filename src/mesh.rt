@@ -17,6 +17,7 @@ pub struct Img {
     pub h: usize,
     /// Row by row; smaller copies of the picture may follow (see `shrink`).
     pub px: Vec<V3>,
+    pub srgb: Option<bool>, // PNG colour conversion, or None for linear HDR.
 }
 
 #[derive(Drop, Debug)]

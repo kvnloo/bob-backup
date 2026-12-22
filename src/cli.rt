@@ -540,29 +540,44 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), Fail> {
-    if !sc.images.is_empty() {
-        return Ok(());
-    }
-    // Only the optional environment may be empty. Skipping a map shifts every later index.
-    if sc.tex.iter().any(|f| nth(f, 0).is_empty()) {
-        return Err(m!("expected a non-empty texture path").fail());
-    }
-    sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
+    let cached = !sc.images.is_empty();
+    if !cached {
+        // Only the optional environment may be empty. Skipping a map shifts every later index.
+        if sc.tex.iter().any(|f| nth(f, 0).is_empty()) {
+            return Err(m!("expected a non-empty texture path").fail());
+        }
+        sc.tex.put(st(&sc.world.hdri));
+    }
+    let mut color = [false; 256];
+    if sc.tex.len() > 1 {
+        let ground = &sc.render.ground_mat;
+        color[ground.ti[0] as usize] = true;
+        for (_, m) in &sc.parts {
+            color[m.mat.ti[0] as usize] = true;
+        }
+    }
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
+            let srgb = i < 255 && *color.at(i.up());
+            if cached {
+                // A shutter sample can change how a picture is used without changing its path.
+                let im = sc.images.at(i);
+                if im.srgb.is_none() || im.srgb == Some(srgb) {
+                    continue;
+                }
+            }
             let d = read_bytes("can't read the picture ", f)?;
             let png = d.starts_with(b"\x89PNG");
-            let color = |m: &Material| m.ti[0] as usize == i.up();
-            let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
+            let got = if png { decode_png(&d, srgb) } else { decode_hdr(&d) };
             let Some((w, h, px)) = got else {
                 return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
             };
-            let mut im = Img { w, h, px };
+            let mut im = Img { w, h, px, srgb: if png { Some(srgb) } else { None } };
             if small {
                 shrink(&mut im);
             }
-            sc.images.push(im);
+            if cached { *sc.images.at_mut(i) = im; } else { sc.images.push(im); }
         }
     }
     Ok(())
@@ -660,9 +675,10 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
         // The moments of one frame share the pictures, which take long to read.
         let same = it.time[0].floor() == at.floor();
         let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
+        let uv = it.scene.uv_maps();
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
         let sc = &mut it.scene;
-        if same && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
+        if same && uv == sc.uv_maps() && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
             sc.tex = tex;
             sc.images = images;
         }

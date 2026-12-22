@@ -174,6 +174,11 @@ camera((0,0,3.2),(0,0,0),fov=42)
 render(size=({WIDTH},{HEIGHT}),spp=8,bounces=1,seed=11,threads=1,denoise=false,ground=false)
 """
 
+    def test_uv_enabled_when_the_shutter_opens(self):
+        write_quadrant_hdr(self.dir / "large.hdr", 128, 128)
+        scene = self.quad_scene('texture="large.hdr",uv=true') + "render(shutter=1,spp=4)\n"
+        self.assertEqual(self.render_y4m(scene), self.render_y4m(scene.replace("uv=true", "uv=t>0")))
+
     def test_uv_orientation_and_non_square_no_aspect_warp(self):
         # Camera at +Z looking at origin with Z-up: +X is right, +Y is up.
         # OBJ v-up: vt (0,1)=top-left(red), (1,1)=top-right(green), (0,0)=bot-left(blue), (1,0)=bot-right(yellow).
