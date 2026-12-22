@@ -540,27 +540,51 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), Fail> {
-    if !sc.images.is_empty() {
-        return Ok(());
-    }
-    // Only the optional environment may be empty. Skipping a map shifts every later index.
-    if sc.tex.iter().any(|f| nth(f, 0).is_empty()) {
-        return Err(m!("expected a non-empty texture path").fail());
-    }
-    sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
+    let cached = !sc.images.is_empty();
+    if !cached {
+        // Only the optional environment may be empty. Skipping a map shifts every later index.
+        if sc.tex.iter().any(|f| nth(f, 0).is_empty()) {
+            return Err(m!("expected a non-empty texture path").fail());
+        }
+        sc.tex.put(st(&sc.world.hdri));
+    }
+    let mut color = [false; 256];
+    let mut bump = [false; 256];
+    if sc.tex.len() > 1 {
+        let ground = &sc.render.ground_mat;
+        color[ground.ti[0] as usize] = true;
+        bump[ground.ti[2] as usize] = sc.render.ground && !sc.render.transparent && ground.bump != rl(0.0);
+        for (_, m) in &sc.parts {
+            color[m.mat.ti[0] as usize] = true;
+            if m.mat.bump != rl(0.0) {
+                bump[m.mat.ti[2] as usize] = true;
+            }
+        }
+    }
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
+            let srgb = i < 255 && *color.at(i.up());
+            let slopes = !small && sc.render.bounces > 0 && i < 255 && *bump.at(i.up());
+            if cached {
+                let im = sc.images.at_mut(i);
+                if slopes && !im.slopes {
+                    render::bump_mips(&mut im.px, im.w, im.h);
+                    im.slopes = true;
+                }
+                continue;
+            }
             let d = read_bytes("can't read the picture ", f)?;
             let png = d.starts_with(b"\x89PNG");
-            let color = |m: &Material| m.ti[0] as usize == i.up();
-            let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
+            let got = if png { decode_png(&d, srgb) } else { decode_hdr(&d, slopes) };
             let Some((w, h, px)) = got else {
                 return Err(words!(m!("can't read the picture "), f, m!(": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)")));
             };
-            let mut im = Img { w, h, px };
+            let mut im = Img { w, h, px, slopes };
             if small {
                 shrink(&mut im);
+            } else if slopes {
+                render::bump_mips(&mut im.px, w, h);
             }
             sc.images.push(im);
         }
@@ -569,7 +593,7 @@ fn load_images(sc: &mut Scene) -> Result<(), Fail> {
 }
 
 /// Radiance .hdr (run-length or flat scanlines), in linear light.
-fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
+fn decode_hdr(b: &[u8], slopes: bool) -> Option<(usize, usize, Vec<V3>)> {
     let g = |i: usize| byte(b, i);
     let mut i = 2usize;
     // The resolution line follows the blank line that ends the header.
@@ -596,10 +620,11 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     if g(0) != 35 || w.min(h) < 2 || w.times(h) > b.len().times(16) {
         return None;
     }
-    let mut px: Vec<V3> = room(w.times(h));
+    let n = w.times(h);
+    let mut px: Vec<V3> = room(if slopes && (w | h) & 1 == 0 { n.plus(n / 3) } else { n });
     // One scanline, channel by channel.
     let mut sl = filled(w.times(4), 0usize);
-    while px.len() < w.times(h) {
+    while px.len() < n {
         if i > b.len() {
             return None;
         }
@@ -659,10 +684,11 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
     if again {
         // The moments of one frame share the pictures, which take long to read.
         let same = it.time[0].floor() == at.floor();
+        let uv = it.scene.uv_maps();
         let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
         let sc = &mut it.scene;
-        if same && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
+        if same && !images.is_empty() && uv == sc.uv_maps() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
             sc.tex = tex;
             sc.images = images;
         }
