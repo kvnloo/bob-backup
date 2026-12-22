@@ -1,6 +1,6 @@
 // Port of Bob's analytic lights, sky and environment sampling (src/render.rt).
 // LightSample.radiance already includes division by the solid-angle density.
-// A zero density marks a delta light. A zero distance rejects the sample.
+// A zero density marks a delta light. Rejected samples have a zero direction.
 
 // In Bob the sun's radius field is its angular diameter in degrees. Evaluate
 // 1-cos(half-angle) without subtracting nearly equal floats for small disks.
@@ -60,9 +60,12 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
     float3 wi = d / dist;
     float intensity = l.color.w / (4.0f * PI * dist2);
     if (kind == 1u) {
-        float ca = -dot(wi, l.dir.xyz);
-        if (ca <= l.shape.x) return {};
-        float s = saturate((ca - l.shape.x) / max(l.shape.y - l.shape.x, 1e-6f));
+        float3 delta = wi + l.dir.xyz;
+        // Inside Bob's distance clamp wi is shorter than one.
+        float chord2 = dist2 == 1e-8f ? 2.0f * (1.0f + dot(wi, l.dir.xyz)) : dot(delta, delta);
+        float margin = l.shape.x - chord2;
+        if (margin <= 0.0f) return {};
+        float s = saturate(margin * l.shape.y);
         intensity *= s * s * (3.0f - 2.0f * s);
     }
     return {wi, dist - 1e-4f, l.color.xyz * intensity, 0.0f};
@@ -73,7 +76,7 @@ inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng
 inline float light_guess(const device Light &l, float3 p, float3 n, bool round) {
     uint kind = uint(l.pos.w);
     float bright = l.color.x + l.color.y + l.color.z;
-    if (kind == 3u) return bright * l.color.w * (round ? 1.0f : saturate(sqrt(2.0f * sun_cap(l)) - dot(n, l.dir.xyz)));
+    if (kind == 3u) return bright * l.color.w * (round ? 1.0f : saturate(sqrt(2.0f * l.bitangent.w) - dot(n, l.dir.xyz)));
     float3 d = l.pos.xyz - p;
     float reach = l.tangent.w;
     float power = l.color.w * bright / (4.0f * PI);
@@ -165,9 +168,8 @@ inline float2 env_pixel(constant World &w, float3 d) {
     return float2(fract(u), saturate(v)) * float2(w.image.xy);
 }
 
-inline float3 environment(constant World &w, float3 d, const device float4 *pixels) {
-    if (w.image.x == 0u) return sky(w, d);
-    float2 pos = env_pixel(w, d) - 0.5f;
+inline float3 environment(constant World &w, float2 pixel, const device float4 *pixels) {
+    float2 pos = pixel - 0.5f;
     pos.y = clamp(pos.y, 0.0f, float(w.image.y - 1u));
     float2 t = fract(pos);
     uint x0 = pos.x < 0.0f ? w.image.x - 1u : uint(pos.x);
@@ -179,35 +181,25 @@ inline float3 environment(constant World &w, float3 d, const device float4 *pixe
     return mix(a, b, t.y) * w.top.w;
 }
 
-inline float env_pdf(constant World &w, float3 d, const device float4 *pixels) {
-    uint count = w.image.x * w.image.y;
-    if (count == 0u) return 0.0f;
-    uint2 xy = min(uint2(env_pixel(w, d)), w.image.xy - 1u);
-    uint i = xy.y * w.image.x + xy.x;
-    const device float4 *image = pixels + w.image.z;
-    float weight = image[i].w - (i == 0u ? 0.0f : image[i - 1u].w);
-    float total = image[count - 1u].w;
-    float sinTheta = max(length(d.xy), 1e-6f);
-    return total > 0.0f ? (weight / total) * float(count) / (2.0f * PI * PI * sinTheta) : 0.0f;
+// Recover Bob's texel weight directly. Differencing rounded CDFs loses dim texels.
+inline float env_pdf(constant World &w, uint2 xy, float sinTheta, const device float4 *pixels) {
+    float3 c = pixels[w.image.z + xy.y * w.image.x + xy.x].xyz;
+    float row = sin(PI * (float(xy.y) + 0.5f) / float(w.image.y));
+    float weight = max(lum(c), 0.0f) * row + 1e-9f;
+    return weight * as_type<float>(w.image.w) / max(sinTheta, 1e-6f);
 }
 
-// pixels.w is the prefix sum of luminance times the row's solid-angle factor.
-inline float3 sample_env(constant World &w, thread Rng &rng, const device float4 *pixels) {
-    uint count = w.image.x * w.image.y;
-    if (count == 0u) return float3(0.0f, 0.0f, 1.0f);
-    const device float4 *image = pixels + w.image.z;
-    float u = rng.f() * image[count - 1u].w;
-    uint lo = 0u, hi = count - 1u;
-    while (lo < hi) {
-        uint mid = lo + ((hi - lo) >> 1u);
-        if (image[mid].w < u) lo = mid + 1u;
-        else hi = mid;
-    }
-    float x = float(lo % w.image.x) + rng.f();
-    float y = float(lo / w.image.x) + rng.f();
-    float theta = PI * y / float(w.image.y);
-    float phi = (0.5f - x / float(w.image.x)) * (2.0f * PI) + w.hdri.x;
-    return float3(sin(theta) * cos(phi), sin(theta) * sin(phi), cos(theta));
+inline LightSample sample_env(constant World &w, thread Rng &rng, const device float4 *pixels) {
+    uint i = sample_cdf(pixels + w.image.z, w.image.x * w.image.y, rng.draw());
+    uint2 xy(i % w.image.x, i / w.image.x);
+    float2 pixel = float2(xy) + rng.pair();
+    float theta = PI * pixel.y / float(w.image.y);
+    float phi = (0.5f - pixel.x / float(w.image.x)) * (2.0f * PI) + w.hdri.x;
+    float r = sin(theta);
+    float3 wi(r * cos(phi), r * sin(phi), cos(theta));
+    float pdf = env_pdf(w, xy, r, pixels);
+    if (pdf <= 0.0f) return {};
+    return {wi, 1e30f, environment(w, pixel, pixels) / pdf, pdf};
 }
 
 // How much fog, this thick and thinning out this high up, a ray meets on its first t metres.
