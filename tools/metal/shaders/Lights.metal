@@ -2,14 +2,6 @@
 // LightSample.radiance already includes division by the solid-angle density.
 // A zero density marks a delta light. Rejected samples have a zero direction.
 
-// In Bob the sun's radius field is its angular diameter in degrees. Evaluate
-// 1-cos(half-angle) without subtracting nearly equal floats for small disks.
-inline float sun_cap(const device Light &l) {
-    float s = sin(min(180.0f, l.tangent.w) * (PI / 720.0f));
-    float cap = 2.0f * s * s;
-    return cap * (2.0f * PI) > 1e-9f ? cap : 0.0f;
-}
-
 // How bright an area light is at uv, each -1 to 1 across it, 1 on average. A softbox fades to its
 // edges, a window has bars as well.
 inline float light_shape(const device Light &l, float2 uv) {
@@ -23,14 +15,15 @@ inline float light_shape(const device Light &l, float2 uv) {
 inline LightSample sample_light(const device Light &l, float3 p, thread Rng &rng) {
     uint kind = uint(l.pos.w);
     if (kind == 3u) {
-        float cap = sun_cap(l);
-        float q = rng.f() * cap;
+        bool delta = l.bitangent.w == 0.0f;
+        float2 u = rng.pair(delta);
+        if (delta) return {-unit(l.dir.xyz), 1e30f, l.color.xyz * l.color.w, 0.0f};
+        float q = u.x * l.bitangent.w;
         float r = sqrt(max(0.0f, q * (2.0f - q)));
-        float phi = 2.0f * PI * rng.f();
+        float phi = 2.0f * PI * u.y;
         float3 wi = unit(r * (l.tangent.xyz * cos(phi) + l.bitangent.xyz * sin(phi))
                          - l.dir.xyz * (1.0f - q));
-        float pdf = cap > 0.0f ? 1.0f / (2.0f * PI * cap) : 0.0f;
-        return {wi, 1e30f, l.color.xyz * l.color.w, pdf};
+        return {wi, 1e30f, l.color.xyz * l.color.w, l.shape.w};
     }
     if (kind == 2u) {
         float width = l.dir.w, height = l.shape.z;
@@ -91,9 +84,8 @@ inline float hit_light(const device Light &l, float3 o, float3 d, float tmax, fl
         return dist * dist / (-dn * width * height);
     }
     if (kind == 3u && tmax >= 1e29f) {
-        float cap = sun_cap(l);
         float3 delta = d + l.dir.xyz;
-        if (dot(delta, delta) < 2.0f * cap) return 1.0f / (2.0f * PI * cap);
+        if (dot(delta, delta) < 2.0f * l.bitangent.w) return l.shape.w;
     }
     return 0.0f;
 }
@@ -119,9 +111,8 @@ inline float3 sky(constant World &w, float3 d) {
         float3 extinction = rayleigh + mie * 1.1f;
         float3 tv = sky_tr(w, z, 1.0f);
         float k = 1.0f - saturate(z);
-        float3 ts = sky_tr(w, s.z, k*k*k*k) + 0.2f * sky_tr(w, s.z, 0.15f);
-        float3 c = (scatter / extinction) * (1.0f - tv) * ts *
-                   (4.0f * w.sun.w * w.top.w * smoothstep(-0.12f, 0.0f, s.z));
+        float3 ts = sky_tr(w, s.z, k*k*k*k) + w.indirect.xyz;
+        float3 c = (scatter / extinction) * (1.0f - tv) * ts * w.sun.w;
         return mix(c, w.bottom.xyz * lum(c), sqrt(max(-z, 0.0f))) + glow;
     }
     float3 c = z >= 0.0f ? mix(w.horizon.xyz, w.top.xyz, pow(z, 0.6f))
@@ -180,21 +171,27 @@ inline LightSample sample_env(constant World &w, thread Rng &rng, const device f
 
 inline void fog(constant World &w, float3 o, float3 d, float tmax,
                 thread float3 &radiance, thread float3 &beta) {
-    if (w.bottom.w <= 0.0f) return;
     float depth = w.bottom.w * tmax;
     if (w.fog.w > 0.0f) {
-        // Integrate from the lower endpoint. This keeps exp(-a) bounded
-        // even for downward rays that never encounter geometry.
+        // Apply Bob's exponent cutoff before integrating from the lower endpoint.
         float h = w.fog.w;
-        float lowerZ = o.z + min(d.z, 0.0f) * tmax;
-        float a = abs(d.z) * tmax / h;
+        float delta = max(d.z * tmax / h, -700.0f);
+        float a = abs(delta);
         float integral = a < 1e-3f ? tmax * (1.0f - 0.5f * a + a*a / 6.0f)
-                                  : (1.0f - exp(-a)) * h / abs(d.z);
-        depth = w.bottom.w * integral * exp(clamp(-lowerZ / h, -80.0f, 80.0f));
+                                  : (1.0f - exp(-a)) * (tmax / a);
+        depth = w.bottom.w * integral * exp(clamp(-o.z / h - min(delta, 0.0f), -80.0f, 80.0f));
     }
-    float tr = exp(-min(80.0f, depth));
+    // Thin fog can scatter visible light even when exp(-depth) rounds to one.
+    float tr, opacity;
+    if (depth < 1e-3f) {
+        opacity = depth * (1.0f - 0.5f * depth);
+        tr = 1.0f - opacity;
+    } else {
+        tr = exp(-min(80.0f, depth));
+        opacity = 1.0f - tr;
+    }
     float3 color = w.horizon.w > 0.0f ? sky(w, unit(float3(d.xy, max(d.z, 0.03f))))
-                                      : w.fog.xyz * w.top.w;
-    radiance += beta * color * (1.0f - tr);
+                                      : w.fog.xyz;
+    radiance += beta * color * opacity;
     beta *= tr < 1e-4f ? 0.0f : tr;
 }
