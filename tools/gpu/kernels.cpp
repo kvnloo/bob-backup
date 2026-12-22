@@ -39,20 +39,23 @@ FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thr
 #endif
 
 // Motion blur: adds a moment to those before, and after the last makes the samples of the whole frame.
-// The noise is that within the moments, as on the CPU: what moves is not noise. In between, `squares`
-// is the sum of the variances of the moments.
-FN void add_moment(Output *all, Output *pixels, uint moment, bool last, uint i) {
+// Straight alpha weights each moment by its hit count, so its variance gets that weight squared.
+FN void add_moment(Output *all, Output *pixels, uint moment, bool last, uint samples, uint i) {
     Output p = pixels[i], a = {};
     if (moment) a = all[i];
-    a.squares.xyz += pixel_variances(p);
+    // set_pixel caps each moment after weighting by coverage.
+    float3 v = pixel_variances(p) * (p.normal.w * p.normal.w);
+    v.x = min(v.x, PIXEL_LIMIT * samples * samples);
+    a.squares.xyz += v;
+    p.color.xyz = min(p.color.xyz, float3(PIXEL_LIMIT * samples));
     a.color.xyz += p.color.xyz, a.albedo.xyz += p.albedo.xyz, a.normal.xyz += p.normal.xyz, a.normal.w += p.normal.w;
     if (!last) {
         all[i] = a;
         return;
     }
-    float hits = max(a.normal.w, 1.0f), inv = a.albedo.w = 1.0f / hits, each = 1.0f / float(moment + 1u);
-    float3 c = a.color.xyz * inv, b = a.albedo.xyz * inv, n = a.normal.xyz * inv;
-    a.squares.xyz = (a.squares.xyz * (each * each) * hits + float3(dot(c, c), dot(b, b), dot(n, n))) * hits;
+    float inv = a.albedo.w = 1.0f / max(a.normal.w, 1.0f);
+    // Keep the variance directly. Adding the squared mean can round it away.
+    a.squares.xyz *= inv * inv;
     pixels[i] = a;
 }
 }
@@ -142,11 +145,11 @@ ENTRY(bob_flakes) EACH_ROW(light_flakes(j, p.y * j.size.x + p.x))
 ENTRY(bob_strew) EACH_ROW(add_fall(j, p))
 ENTRY(bob_fall) EACH_ROW(put_fall(j, p.y * j.size.x + p.x))
 #endif
-ENTRY(bob_moment) EACH_ROW(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, p.y * j.size.x + p.x))
-ENTRY(bob_prepare) EACH_ROW(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, p))
+ENTRY(bob_moment) EACH_ROW(add_moment((Output *)j.a, j.outputs, j.knobs.x, j.knobs.y, j.cfg.frame.z, p.y * j.size.x + p.x))
+ENTRY(bob_prepare) EACH_ROW(denoise_prepare(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, p))
 ENTRY(bob_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p))
 ENTRY(bob_filter) EACH_ROW(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
-ENTRY(bob_resolve) EACH_ROW(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
+ENTRY(bob_resolve) EACH_ROW(resolve_color(j.cfg, j.knobs.x, j.outputs, j.a, p))
 ENTRY(bob_bloom_start) EACH_ROW(bloom_start(j.cfg, j.settings, j.a, j.b, p))
 ENTRY(bob_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.knobs.x, p))
 ENTRY(bob_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (packed_uchar3 *)j.outputs, p))

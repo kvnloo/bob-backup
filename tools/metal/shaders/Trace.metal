@@ -687,6 +687,19 @@ inline void camera_ray(constant Config &cfg, uint2 xy, float2 halfSize, thread R
     path_start(path, o, d);
 }
 
+// Bob's set_pixel bounds both light and variance before filtering.
+constant float PIXEL_LIMIT = 1e15f;
+
+inline float4 limited_pixel(float3 color, float variance) {
+    return float4(min(color, float3(PIXEL_LIMIT)), min(variance, PIXEL_LIMIT));
+}
+
+// Welford's update using the running sum. Squared means lose small differences in bright light.
+inline float light_m2(float3 sum, float n, float3 c) {
+    float3 d = (sum - n * c) * (1.0f / max(n, 1.0f));
+    return dot(d,d) * (n / (n + 1.0f));
+}
+
 #ifndef BOB_GPU
 kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          const device float4 *vertices [[buffer(1)]],

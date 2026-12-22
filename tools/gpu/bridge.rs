@@ -990,7 +990,7 @@ unsafe fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgb: *mu
     };
     if denoise {
         let (paint, guides) = (b + stride as Ptr, b + 2 * stride as Ptr);
-        step(PREPARE, [a, paint, guides, 0], [0; 2])?;
+        step(PREPARE, [a, paint, guides, 0], [moment, 0])?;
         // Two passes over the albedo, the light divided by it, four over the light, and back.
         for pass in 0..6u32 {
             let side = if pass < 2 { paint } else { a };
@@ -998,12 +998,11 @@ unsafe fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgb: *mu
                 step(PAINT, [a, paint, 0, 0], [0; 2])?;
             }
             let (from, to) = if pass & 1 == 1 { (b, side) } else { (side, b) };
-            // The second and last passes over the light allow for more noise.
-            step(FILTER, [from, to, guides, 0], [1 << if pass < 2 { pass } else { pass - 2 }, u32::from(pass == 3 || pass == 5)])?;
+            step(FILTER, [from, to, guides, 0], [1 << if pass < 2 { pass } else { pass - 2 }, pass])?;
         }
         step(PAINT, [a, paint, 0, 0], [1, 0])?;
     } else {
-        step(RESOLVE, [a, 0, 0, 0], [0; 2])?;
+        step(RESOLVE, [a, 0, 0, 0], [moment, 0])?;
     }
     if flakes > 0 {
         step(FALL, [a, 0, 0, falls[3]], [moment + 1, 0])?;

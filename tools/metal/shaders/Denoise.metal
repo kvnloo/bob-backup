@@ -73,28 +73,35 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
     float3 sum = 0.0f;
     float weightSum = 0.0f, variance = 0.0f;
     for (int ty = -2; ty <= 2; ++ty) {
+        const uint y = xy.y + uint(ty) * spacing;
+        if (y >= size.y) continue;
+        // Bob clips rows but repeats the edge column of the overlapping patches.
+        const uint top = min(xy.y, y) > 0;
+        const uint rows = 1u + top + uint(max(xy.y, y) + 1 < size.y);
+        const float mean = 1.0f / (3.0f * rows);
         for (int tx = -2; tx <= 2; ++tx) {
-            const int2 shift = int2(tx, ty) * int(spacing);
-            const uint2 at = uint2(int2(xy) + shift);
-            if (any(at >= size)) continue;
-            const uint j = at.y * size.x + at.x;
+            const uint x = xy.x + uint(tx) * spacing;
+            if (x >= size.x) continue;
+            const uint j = y * size.x + x;
             // The centre patch has zero differences and nonnegative variance, so its weight saturates.
             float g = 1.0f;
             if (i != j) {
-                // Mean colour distance of the 3x3 pixels around, inside the frame.
-                float d = 0.0f, count = 0.0f;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        uint2 a = uint2(int2(xy) + int2(dx, dy)), b = uint2(int2(a) + shift);
-                        if (any(a >= size) || any(b >= size)) continue;
-                        float4 u = src[a.y * size.x + a.x], v = src[b.y * size.x + b.x];
-                        d += apart(u, v, 0.5f, 2e-4f, 3e-6f);
-                        count += 1.0f;
-                    }
-                }
                 float s = max(apart(pa, albedo[j], 1.2f, 0.0f, 0.006f),
                               apart(pn, normal[j], 1.2f, 0.0f, 0.036f));
-                g = saturate(1.0f - 0.25f * max(s * strict, d / count));
+                // A zero guide weight rules out the whole patch.
+                s *= strict;
+                if (s >= 4.0f) continue;
+                uint left = min(xy.x, x) > 0;
+                uint right = max(xy.x, x) + 1 < size.x;
+                float3 col = 0.0f;
+                for (uint row = 0; row < rows; ++row) {
+                    uint offset = (row - top) * size.x;
+                    col.x += apart(src[i+offset-left], src[j+offset-left], 0.5f, 2e-4f, 3e-6f);
+                    col.y += apart(src[i+offset], src[j+offset], 0.5f, 2e-4f, 3e-6f);
+                    col.z += apart(src[i+offset+right], src[j+offset+right], 0.5f, 2e-4f, 3e-6f);
+                }
+                float d = (col.x + col.y + col.z) * mean;
+                g = saturate(1.0f - 0.25f * max(s, d));
                 g *= g;
             }
             g *= g * taps[tx + 2] * taps[ty + 2];
