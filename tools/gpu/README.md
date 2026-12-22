@@ -136,7 +136,7 @@ python3 tools/gpu/build.py --standin  # and the stand-in
 BOB_GPU_LIB=target/libstandin.so python3 tools/gpu/test_gpu.py
 ```
 
-It takes Rust with the source of its library ([as here](../native/README.md)), clang and lld 18, and patch. With zopfli the program gets some 3 % smaller. `BOB_AMD_ARCH="gfx1100"` builds for fewer AMD cards.
+It takes Rust with the source of its library ([as here](../native/README.md)), clang and lld 18. With zopfli the program gets some 3 % smaller. `BOB_AMD_ARCH="gfx1100"` builds for fewer AMD cards.
 
 The kernels are those of the [Metal build](../metal/README.md), one source for all three makers:
 [include/](include) gives clang the words of Metal that they use, and [kernels.cpp](kernels.cpp)

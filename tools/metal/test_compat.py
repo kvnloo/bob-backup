@@ -1,7 +1,7 @@
-"""The Metal compatibility conversion and patches, and the hooks for Windows, apply to the current sources."""
+"""The Metal adapter translates the current sources."""
 import importlib.util
 from pathlib import Path
-import shutil
+import re
 import sys
 from tempfile import TemporaryDirectory
 import unittest
@@ -23,7 +23,6 @@ class Compat(unittest.TestCase):
                 self.assertIn("pub ", code)
                 self.assertNotIn("#[unconfined]", code)
 
-    @unittest.skipUnless(shutil.which("patch"), "patch is not installed")
     def test_prepare_applies_to_current_sources(self):
         with TemporaryDirectory() as directory:
             work = Path(directory)
@@ -43,6 +42,39 @@ class Compat(unittest.TestCase):
             native.words(work)
             native.windows(work)
             self.assertIn("crate::host::args()", (work / "cli.rs").read_text(encoding="utf-8"))
+
+    def test_dispatch_preserves_bob_expressions(self):
+        source = (ROOT / "src" / "render.rt").read_text()
+        source = source.replace("held: &mut Held)", "held: &mut Held,\n)")
+        source = re.sub(r"Bvh\s*::\s*build\s*\(", "Bvh :: build ( // test; keep arguments\n        extra_arg, ", source)
+        bloom = 'let bl: Real = { let mode = ";"; custom_bloom(mode) };'
+        source = re.sub(r"let\s+bl\s*=\s*[^;]+;", "// Bvh::build(old);\n    " + bloom, source)
+        source = re.sub(r"(?m)^    let (?:rs|exp) = .*", r"    //\g<0>\n\g<0>", source)
+        source = source.replace("let (plo, phi)", "let (plo,phi)").replace("a, stats }", "a, stats,\n    }")
+        source += "\nfn unrelated() {\n    let bl = 0;\n}\n"
+        setup, _ = convert("render", source).split("gpu::render")
+        self.assertIn("extra_arg", setup)
+        self.assertIn(bloom, setup)
+
+    def test_frame_hooks(self):
+        source = (ROOT / "src" / "cli.rt").read_text() + "\n// load_images(sc)\n"
+        formatted = re.sub(r"while\s+k\s*<\s*n\s*&&", "while k<n &&", source)
+        formatted = re.sub(r"&\s*mut\s+written\s*,?\s*\)\s*\?;", "&mut written, // outputs\n        )?;", formatted)
+        formatted = re.sub(r"width\s*\.\s*saturating_mul", "width\n        .saturating_mul", formatted)
+        formatted = re.sub(r"&\s*all\s*,\s*", "& all , // timer; keep closure\n        ", formatted)
+        for backend in ("metal", "gpu"):
+            code = convert("cli", formatted, backend=backend)
+            self.assertIn("frames::run", code)
+            self.assertIn("timer; keep closure", code)
+            self.assertIn("// outputs", code)
+        for case, invalid in {
+            "missing": source.replace("load_images", "skip_images"),
+            "duplicate": source + "\nload_images( sc )",
+            "changed argument": re.sub(r"(=\s*render_frame\s*\()", r"\1extra, ", source),
+            "changed loop": re.sub(r"while\s+k\s*<\s*n\s*&&", "while k<=n &&", formatted),
+        }.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                convert("cli", invalid)
 
 
 if __name__ == "__main__":

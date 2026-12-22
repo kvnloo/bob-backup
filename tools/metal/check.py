@@ -3,6 +3,7 @@
 import argparse
 import json
 import math
+import os
 import re
 import runpy
 import shutil
@@ -289,6 +290,14 @@ def main():
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
         compare(SPHERES, "480x270", 16, repeat=True)
+        # Manual exposure skips metering, but photo autofocus still traces CPU rays.
+        focus = tmp / "autofocus.pipe"
+        focus.write_text("""
+part = box(1) | mat(emissive=(1,0.5,0.2),emission=1)
+camera((0,-3,0),(0,0,0),fov=35)
+photo(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=1,lens=0)
+""")
+        compare(focus, "16x12", 2)
         # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
         clear = tmp / "transparent.pipe"
         for denoise in ("false", "true"):
@@ -305,6 +314,7 @@ def main():
             check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
         print("PASS straight alpha, sample batches and unfiltered coverage")
+
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
@@ -320,11 +330,28 @@ def main():
         # Pictures by UVs, a normal map and a mask of the coat: the scene and the files of ../gpu.
         shutil.copytree("tools/gpu/scenes", tmp / "scenes")
         (tmp / "scenes/waves.hdr").write_bytes(runpy.run_path("tools/gpu/build.py")["waves"]())
-        compare(tmp / "scenes/flag.pipe", "480x270", 64)
+        root = Path.cwd()
+        try:
+            os.chdir(tmp / "scenes")
+            compare(Path("flag.pipe"), "480x270", 64)
+        finally:
+            os.chdir(root)
         render("examples/animation.pipe", "gpu", "137x83", 4, frames=3)
         frames = sorted(tmp.glob("gpu*.png"))
         check(frames == [tmp / f"gpu_{i:04d}.png" for i in range(3)], "wrong frame names")
         check(len({rgb(f, "137x83") for f in frames}) == 3, "animation did not move")
+        # Only the middle frame opens the shutter.
+        shutter_scene = tmp / "animated_shutter.pipe"
+        shutter_scene.write_text("""
+p = box(1)
+world(color=(t*fps/4,0.2,0.5))
+render(threads=1,shutter=frame*(2-frame),ground=false,exposure=0,bloom=0,denoise=false)
+""")
+        for mode in ("cpu", "gpu"):
+            render(shutter_scene, mode, "16x12", 4, frames=3)
+        for k in range(3):
+            check(rgb(tmp / f"gpu_{k:04d}.png", "16x12") == rgb(tmp / f"cpu_{k:04d}.png", "16x12"),
+                  f"animated shutter mismatch at frame {k}")
         print("PASS #34 topology, Metal repeat, transparent shadows, sun under water, UVs, animation")
 
         if args.all:
@@ -351,18 +378,20 @@ render(transparent=true, bounces=0, denoise=false)
 item = box(0.7, at=(0.4*(k//2),0,0)) | mat(color=(0.2*k,0.4,0.7))
 world(color=(0.2,0.2,0.2))
 camera((0.1*k,-3,1),(0,0,0),fov=40)
-render(size=(96,64), spp=4, frames=4, fps=12)
+world(color=(1,1,1))
+render(size=(96,64), spp=4, frames=4, fps=12, exposure=0, threads=1)
 """
             result, _ = invoke("eval", "--gpu", "--render", sequence, "-",
                                script="k = frame + frames - 4 + fps - 12\n" + script)
             paths = [tmp / f"sequence_{k:04d}.png" for k in range(4)]
             check(result["written"] == list(map(str, paths)), "out-of-order frame list")
-            check("as=0.000ms" in result["render"].split(), "unchanged geometry rebuilt")
-            for k, path in enumerate(paths):
+            check(re.search(r"\bas=0(?:\.0+)?ms\b", result["render"]), "unchanged geometry rebuilt")
+            frames = [rgb(path, "96x64") for path in paths]
+            for k, frame in enumerate(frames):
                 invoke("render", "--gpu", "--frames", "1", "--out", single, "-",
                        script=f"k = {k}\n" + script)
-                check(path.read_bytes() == single.read_bytes(), f"frame {k} differs from independent render")
-            check(len({path.read_bytes() for path in paths}) == 4, "stale frame data")
+                check(frame == rgb(single, "96x64"), f"frame {k} differs from independent render")
+            check(len(set(frames)) == 4, "stale frame data")
             # A failing stage must stop the others, and the earliest failing frame is reported.
             for path, source, error, count in [
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),

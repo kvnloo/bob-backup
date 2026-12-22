@@ -2,7 +2,6 @@
 import importlib.util
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -56,7 +55,6 @@ class Build(unittest.TestCase):
             self.assertIn("fn fbx_main(", code)
             self.assertNotIn("std::env::args()", code)
 
-    @unittest.skipUnless(shutil.which("patch"), "patch is not installed")
     def test_macos(self):
         # In a process of its own: these modules have the names of this folder's.
         (self.work / "mac").mkdir()

@@ -39,10 +39,10 @@ get() {
     rm -f "$2" "$2.sums"
     return 1
 }
-# To compile it: an arm64 Rust toolchain, Xcode's clang, patch, arm64 Python.
+# To compile it: an arm64 Rust toolchain, Xcode's clang, arm64 Python.
 can_build() {
     [ "$(uname -m)" = arm64 ] && command -v rustc >/dev/null 2>&1 && rustc -vV 2>/dev/null | grep -q '^host: aarch64-apple-darwin$' &&
-        xcrun --find clang >/dev/null 2>&1 && command -v patch >/dev/null 2>&1 &&
+        xcrun --find clang >/dev/null 2>&1 &&
         [ "$(python3 -c 'import platform; print(platform.machine())' 2>/dev/null)" = arm64 ]
 }
 # The program made for this Mac. The bob already installed stays unless the new one runs.
