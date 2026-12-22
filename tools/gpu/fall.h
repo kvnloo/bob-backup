@@ -29,11 +29,11 @@ inline void light_flake(const thread Scene &sc, device Flake &f, uint samples, u
     if (small) samples = 1u;
     uint number = uint(f.more.y);
     Rng rng;
-    rng.init(seed, number, 0u, 0u);
+    rng.init(seed, number);
     float3 sum = 0.0f;
     for (uint s = 0; s < samples; ++s) {
         rng.start(s);
-        Path path;
+        Path path = {};
         path_start(path, o, d);
         path.flake = far;
         trace_path(sc, path, rng);

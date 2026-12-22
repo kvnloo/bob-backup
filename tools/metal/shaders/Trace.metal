@@ -152,9 +152,6 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
             s.ng = -s.ng;
             s.n = n = wo = -s.n;
             m.lam = true;
-            m.base = 1.0f;
-            m.metallic = m.clearcoat = 0.0f;
-            m.rough = m.asp = 1.0f;
             return true;
         }
         float3 pd = extinction * tr;
@@ -389,37 +386,38 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         float a = m.rough*m.rough;
         float eta = s.front ? m.ior : 1.0f/m.ior;
         float k = 1.0f/eta;
-        float3 h = smooth ? n : dielectric_normal(n,wo,a,rng);
-        float3 reflected, transmitted;
-        bool refl = false;
-        for (uint tries = 0; tries < 8; ++tries) {
+        float3 t, b;
+        onb(n, t, b);
+        bool reflectRay = false;
+        float3 nd = d;
+        // Resample masked microfacets as in the CPU dielectric path.
+        float2 u = smooth ? float2(0) : rng.pair();
+        for (uint attempt = 0; attempt < 8; ++attempt) {
+            float3 h = smooth ? n : ggx_sample_vndf(n, t, b, wo, a, a, u.x, u.y);
             float ci = dot(wo,h);
             float fr = fresnel_dielectric(max(ci,0.0f),eta);
             float c2 = 1.0f - k*k*(1.0f-ci*ci);
-            reflected = unit(h*(2.0f*ci)-wo);
-            transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
-            // Trace both directions for the first three sharp interactions.
-            if (!opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f &&
-                c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
+            float3 reflected = unit(h*(2.0f*ci)-wo);
+            float3 transmitted = unit(d*k+h*(k*ci-sqrt(max(0.0f,c2))));
+            if (attempt == 0 && !opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f
+                && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
                 ++queued;
                 path.split = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
                 ++splits;
-                beta *= (1.0f-fr);
+                beta *= 1.0f-fr;
+                nd = transmitted;
                 break;
             }
-            refl = c2 < 0.0f || rng.f() < fr;
-            float3 wi = refl ? reflected : transmitted;
-            // Resample a masked direction or one on the wrong side, as in render.rt.
-            if (refl == (dot(wi,s.ng) > 0.0f) &&
-                (smooth || rng.f() < smith_g1(abs(dot(wi,n)),a))) break;
-            if (!smooth) h = dielectric_normal(n,wo,a,rng);
+            reflectRay = c2 < 0.0f || rng.f() < fr;
+            nd = reflectRay ? reflected : transmitted;
+            if (reflectRay == (dot(nd,s.ng) > 0.0f)
+                && (smooth || rng.f() < smith_g1(abs(dot(nd,n)), a))) break;
+            // Bob advances the stream even on the last rejection.
+            if (!smooth) u = rng.pair();
         }
-        if (refl) {
-            if (dot(reflected,s.ng) <= 0.0f) return false;
-            d = reflected;
-        } else {
-            if (dot(transmitted,s.ng) >= 0.0f) return false;
-            // Radiance scales by (n_i / n_t)^2 on transmission, including split paths.
+        if (reflectRay ? dot(nd,s.ng) <= 0.0f : dot(nd,s.ng) >= 0.0f) return false;
+        d = nd;
+        if (!reflectRay) {
             beta *= k*k;
             extinction = 0.0f;
             if (s.front) {
@@ -427,7 +425,6 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
                 else beta *= m.base;
                 tint *= m.base;
             }
-            d = transmitted;
         }
         o = s.p + d*eps;
         pdf = 0.0f;
@@ -629,7 +626,7 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
     uint hits = job.x;
     if (cfg.options.w != 0u && job.x != 0u) hits = hitCounts[id];
     Rng rng;
-    rng.init(cfg.options.xy,id,job.x,as_type<uint2>(float2(sum.albedo.w,sum.normal.w)));
+    rng.init(cfg.options.xy,id);
     float aspect = float(cfg.frame.x)/float(cfg.frame.y);
     Path path;
     for (uint s = job.x; s < job.x + job.y; ++s) {
@@ -651,8 +648,6 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
         sum.normal.w = float(hits);
     } else {
         if (cfg.options.w != 0u) hitCounts[id] = hits;
-        sum.albedo.w = as_type<float>(uint(rng.state));
-        sum.normal.w = as_type<float>(uint(rng.state >> 32));
     }
     outputs[id] = sum;
 }

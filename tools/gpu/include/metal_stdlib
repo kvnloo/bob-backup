@@ -26,6 +26,7 @@ typedef long long bob_long;  // 64 bits on every system
 // ---- Vectors. `v.xyz` and `v.xy` are the first parts of v itself; other orders are read only.
 template <class V, class T, int A, int B, int C = -1> struct Order {
     T e[C < 0 ? (A > B ? A : B) + 1 : 3];
+    FN void operator+=(V v) { e[A] += v.x; e[B] += v.y; }
     FN operator V() const {
         if constexpr (C < 0) return V(e[A], e[B]);
         else return V(e[A], e[B], e[C]);
@@ -71,8 +72,12 @@ template <class T> struct alignas(sizeof(T) * 4) vec4 {
         vec2<T> xy;
         Order<vec2<T>, T, 1, 2> yz;
         Order<vec2<T>, T, 2, 3> zw;
+        Order<vec2<T>, T, 0, 2> xz;
+        Order<vec2<T>, T, 0, 3> xw;
+        Order<vec2<T>, T, 1, 3> yw;
     };
     vec4() = default;
+    FN constexpr vec4(vec2<T> a, vec2<T> b) : x(a.x), y(a.y), z(b.x), w(b.y) {}
     FN constexpr vec4(T v) : x(v), y(v), z(v), w(v) {}
     FN constexpr vec4(T a, T b, T c, T d) : x(a), y(b), z(c), w(d) {}
     FN constexpr vec4(vec2<T> v, T c, T d) : x(v.x), y(v.y), z(c), w(d) {}
@@ -88,11 +93,13 @@ typedef vec2<int> int2;
 typedef vec2<uint> uint2;
 typedef vec4<uint> uint4;
 typedef vec2<long> long2;
+typedef vec3<ulong> ulong3;
 typedef vec3<long> long3; typedef vec3<uint> uint3;
 typedef vec3<uchar> uchar3;
 typedef vec4<uchar> uchar4;
 typedef vec2<bool> bool2;
 typedef vec3<bool> bool3;
+typedef vec4<bool> bool4;
 
 // ---- Operators, one component at a time.
 #define OPS(V, S, E)                                                                             \
@@ -121,6 +128,12 @@ typedef vec3<bool> bool3;
 #define E4(R, op) return R(a.x op b.x, a.y op b.y, a.z op b.z, a.w op b.w);
 OPS(float2, float, E2) OPS(float3, float, E3) OPS(float4, float, E4)
 OPS(int2, int, E2) OPS(uint2, uint, E2) OPS(long3, long, E3)
+OPS(ulong3, ulong, E3)
+FN uint3 operator&(uint a, uint3 b) { return uint3(a & b.x, a & b.y, a & b.z); }
+FN uint2 operator>>(uint2 a, uint b) { return uint2(a.x >> b, a.y >> b); }
+FN uint2 operator<<(uint2 a, uint b) { return uint2(a.x << b, a.y << b); }
+FN uint2 operator^(uint2 a, uint b) { return uint2(a.x ^ b, a.y ^ b); }
+FN float4 operator-(float4 a) { return float4(-a.x, -a.y, -a.z, -a.w); }
 FN float2 operator-(float2 a) { return float2(-a.x, -a.y); }
 FN float3 operator-(float3 a) { return float3(-a.x, -a.y, -a.z); }
 
@@ -132,11 +145,14 @@ FN float3 operator-(float3 a) { return float3(-a.x, -a.y, -a.z); }
     FN B operator==(V a, V b) { E(B, ==) }                                                       \
     FN B operator!=(V a, V b) { E(B, !=) }
 COMPARE(float2, bool2, E2) COMPARE(float3, bool3, E3) COMPARE(uint2, bool2, E2)
+COMPARE(uint3, bool3, E3) COMPARE(float4, bool4, E4)
+FN float2 select(float2 a, float2 b, bool2 c) { return float2(c.x ? b.x : a.x, c.y ? b.y : a.y); }
 FN bool3 operator&&(bool3 a, bool3 b) { E3(bool3, &) }
 FN bool any(bool2 b) { return b.x | b.y; }
 FN bool any(bool3 b) { return b.x | b.y | b.z; }
 FN bool all(bool2 b) { return b.x & b.y; }
 FN bool all(bool3 b) { return b.x & b.y & b.z; }
+FN bool all(bool4 b) { return b.x & b.y & b.z & b.w; }
 FN float3 select(float3 a, float3 b, bool3 c) {
     return float3(c.x ? b.x : a.x, c.y ? b.y : a.y, c.z ? b.z : a.z);
 }
@@ -237,6 +253,14 @@ FN float atan2(float y, float x) {
 // ---- The same for vectors.
 #define MAP2(f) FN float2 f(float2 v) { return float2(f(v.x), f(v.y)); }
 #define MAP3(f) FN float3 f(float3 v) { return float3(f(v.x), f(v.y), f(v.z)); }
+FN uint ctz(uint x) { return x ? __builtin_ctz(x) : 32u; }
+FN float cospi(float x) { return cos(x * M_PI_F); }
+FN float sinpi(float x) { return sin(x * M_PI_F); }
+FN float4 sqrt(float4 a) { return float4(sqrt(a.x), sqrt(a.y), sqrt(a.z), sqrt(a.w)); }
+FN float2 rint(float2 a) { return float2(__builtin_rintf(a.x), __builtin_rintf(a.y)); }
+FN float fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
+FN float2 fma(float2 a, float2 b, float2 c) { return float2(fma(a.x,b.x,c.x), fma(a.y,b.y,c.y)); }
+FN float3 fma(float3 a, float3 b, float3 c) { return float3(fma(a.x,b.x,c.x), fma(a.y,b.y,c.y), fma(a.z,b.z,c.z)); }
 MAP2(abs) MAP2(floor) MAP2(fract) MAP2(saturate)
 MAP3(abs) MAP3(floor) MAP3(fract) MAP3(saturate) MAP3(sqrt) MAP3(exp) MAP3(log)
 FN float2 min(float2 a, float2 b) { return float2(min(a.x, b.x), min(a.y, b.y)); }
