@@ -45,6 +45,7 @@ struct Config {
 struct RawMat {
     fields: [F4; 13],
     images: U4,
+    window_faces: [i64; 2],
 }
 
 #[repr(C)]
@@ -79,7 +80,7 @@ struct Timings {
 
 const _: () = {
     assert!(std::mem::size_of::<Config>() == 272);
-    assert!(std::mem::size_of::<RawMat>() == 224);
+    assert!(std::mem::size_of::<RawMat>() == 15 * 16);
     assert!(std::mem::size_of::<Emitter>() == 16);
 };
 
@@ -151,6 +152,13 @@ fn material(m: &Material, tex: Place) -> RawMat {
             xyz(tex.3, m.fin_k.to_f32()),
         ],
         images: [m.ti[0] as u32, m.ti[1] as u32, m.ti[2] as u32, m.brush as u32],
+        // Truncate before rounding the part centre to f32, or entire floors change.
+        window_faces: if m.sk == super::SH_WINDOWS {
+            let f = tex.0.x * 7.3 + tex.0.y * 3.1;
+            [(f - 5.0).to_i64_in(), (f + 5.0).to_i64_in()]
+        } else {
+            [0; 2]
+        },
     }
 }
 

@@ -386,6 +386,13 @@ ground(shader="checker", scale=2)
 camera((0,-3,1.3),(0,0,1),fov=40)
 render(threads=1,bounces=6,bloom=0,denoise=false)
 """)
+
+        # Rounding the part centre before truncating the seed changes entire floors.
+        direct("windows", '(-1,-7,4),(-1,3,4),fov=36',
+            'wall = box(8,2,8,at=(-1,3,4)) | mat("windows",scale=2,lit=0.5)',
+            ground=True,
+        )
+
         # A narrow cone can round to zero width. A close light can have no shadow segment.
         def wall_light(name, light, fov):
             direct(name, f'(0,-2,0),(0,0,0),fov={fov}',
@@ -406,6 +413,9 @@ camera((1,-4,3),(0,0,1),fov=32)
 """)
 
         sphere("rectangle", "aniso=0.95", "(2,0.5)")
+        for mode in ("spun", "sunburst"):
+            sphere(mode, f'aniso=0.95, brush="{mode}"')
+        sphere("rough_var", "aniso=0.95, rough_var=1")
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)

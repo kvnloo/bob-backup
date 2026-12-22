@@ -6,11 +6,17 @@ enum PatternKind : uint {
 
 // Bob hashes signed lattice coordinates with wrapping 64-bit arithmetic.
 // Keep all 64 bits until the final step so that CPU and GPU agree on each cell.
-inline float mat_hash(long x, long y, long z) {
-    ulong h = (ulong(x) * 73856093ul) ^ (ulong(y) * 19349663ul) ^ (ulong(z) * 83492791ul);
+constant ulong3 HASH_STRIDE = ulong3(73856093ul, 19349663ul, 83492791ul);
+
+inline float mat_mix(ulong h) {
     h = (h ^ (h >> 33)) * 0xff51afd7ed558ccdul;
     h = (h ^ (h >> 33)) * 0xc4ceb9fe1a85ec53ul;
     return float((h ^ (h >> 33)) & 0xFFFFFFul) * (1.0f / 16777216.0f);
+}
+
+inline float mat_hash(long x, long y, long z) {
+    ulong3 h = ulong3(x, y, z) * HASH_STRIDE;
+    return mat_mix(h.x ^ h.y ^ h.z);
 }
 
 // Cubically interpolated value noise. xyz are the gradient and w is the value.
@@ -19,14 +25,16 @@ inline float4 mat_noise(float3 p) {
     long3 c = long3(clamp(cell, -4.6e18f, 4.6e18f));
     float3 t = p - cell;
     float3 f = t*t*(3.0f - 2.0f*t);
-    float v000 = mat_hash(c.x,   c.y,   c.z);
-    float v100 = mat_hash(c.x+1, c.y,   c.z);
-    float v010 = mat_hash(c.x,   c.y+1, c.z);
-    float v110 = mat_hash(c.x+1, c.y+1, c.z);
-    float v001 = mat_hash(c.x,   c.y,   c.z+1);
-    float v101 = mat_hash(c.x+1, c.y,   c.z+1);
-    float v011 = mat_hash(c.x,   c.y+1, c.z+1);
-    float v111 = mat_hash(c.x+1, c.y+1, c.z+1);
+    // Adjacent corners differ by one stride in wrapping arithmetic.
+    ulong3 lo = ulong3(c) * HASH_STRIDE, hi = lo + HASH_STRIDE;
+    float v000 = mat_mix(lo.x ^ lo.y ^ lo.z);
+    float v100 = mat_mix(hi.x ^ lo.y ^ lo.z);
+    float v010 = mat_mix(lo.x ^ hi.y ^ lo.z);
+    float v110 = mat_mix(hi.x ^ hi.y ^ lo.z);
+    float v001 = mat_mix(lo.x ^ lo.y ^ hi.z);
+    float v101 = mat_mix(hi.x ^ lo.y ^ hi.z);
+    float v011 = mat_mix(lo.x ^ hi.y ^ hi.z);
+    float v111 = mat_mix(hi.x ^ hi.y ^ hi.z);
     float3 k = float3(v100, v010, v001) - v000;
     float xy = v110 - v010 - k.x;
     float yz = v011 - v001 - k.y;
@@ -183,7 +191,7 @@ inline float mat_windows(const device RawMat &m, float3 p, float3 n, float3 d, f
     bool hole = mat_open(o, fl, half_);
     o += e*0.03f;
     float gl = hole && mat_open(o, fl, half_) ? 1.0f : 0.0f;
-    long f = long(m.tex.x*7.3f + m.tex.y*3.1f + copysign(5.0f, side ? n.x : n.y));
+    long f = (side ? n.x : n.y) < 0.0f ? m.windowFaces.x : m.windowFaces.y;
     float lit = m.emission.w > 0.0f ? m.emission.w : 0.5f;
     float all = mat_hash(long(fl), f, 7);
     float wide = floor(1.0f + 5.0f*all), g = floor(o.x/wide);
@@ -337,7 +345,7 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
             s = noise.w;
         } else if (kind == SH_RIPPLE) {
             s = 0.0f;
-            if (bump > 0.0f) {
+            if (bump > 0.0f && n.z != 0.0f) {
                 float3 f = unit(float3(d.x, d.y + 1e-9f, 0.0f));
                 float3 side = float3(-f.y, f.x, 0.0f);
                 float3 g = mat_fbm(float3(dot(q, f), dot(q, side)*0.25f, q.z), 4).xyz;
@@ -417,14 +425,18 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         float sm = mat_fbm(local*25.0f + float3(3.1f, 7.7f, 1.3f), 4).w;
         out.base *= 1.0f - 0.12f*wear*sm;
         out.rough += wear*0.25f*smoothstep(0.4f, 0.8f, sm);
-        float3 g = transpose(mat_turn) * mat_fbm((mat_turn * local)*250.0f, 3).xyz;
-        n = unit(n - (g - n*dot(g, n)) * (wear*0.02f*saturate(1.0f - fp*500.0f)));
-    }
-    if (m.edge.w > 0.0f) {
-        float sm = mat_fbm((mat_turn * local)*30.0f, 5).w;
-        out.rough += m.edge.w*0.3f*smoothstep(0.3f, 0.85f, sm);
+        float fade = saturate(1.0f - fp*500.0f);
+        if (fade > 0.0f) {
+            float3 g = transpose(mat_turn) * mat_fbm(mat_turn * local * 250.0f, 3).xyz;
+            n -= (g - n*dot(g, n)) * (wear*0.02f*fade);
+        }
+        n = unit(n);
     }
 
+    if (m.edge.w > 0.0f) {
+        float variation = mat_fbm(mat_turn * local * 30.0f, 5).w;
+        out.rough += m.edge.w * 0.3f * smoothstep(0.3f, 0.85f, variation);
+    }
     // Pictures: by the UVs of the surface if it has them, else boxed.
     float tile = m.pattern.w < 0.0f ? 1.0f : max(m.pattern.w, 1e-3f);
     bool laid = sheet.at.z > 0.0f;

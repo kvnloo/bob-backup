@@ -313,7 +313,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 48 ||
             buffers[5].length < (NSUInteger)layout[5] * 112 || buffers[6].length < (NSUInteger)layout[6] * 16)
             return fail(err, @"Incomplete Metal triangle, light or emitter data");
-        if (buffers[3].length % 16 || buffers[4].length % 224 || buffers[7].length % 16 || buffers[8].length % 16)
+        if (buffers[3].length % 16 || buffers[4].length % (15 * 16) || buffers[7].length % 16 || buffers[8].length % 16)
             return fail(err, @"Unaligned Metal edge, material or texture buffer length");
 
         BobPipelines *p = pipelines(shader_source, err);
@@ -344,7 +344,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 f.input[i] = [device newBufferWithBytes:blob.bytes length:blob.length options:MTLResourceStorageModeShared];
             } else {
                 // A zero-area triangle builds a legal empty acceleration structure.
-                static const uint8_t zeros[272] = {};
+                static const uint8_t zeros[15 * 16] = {};
                 f.input[i] = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
             }
             if (!f.input[i]) return fail(err, [NSString stringWithFormat:@"Cannot allocate Metal buffer %d", i]);

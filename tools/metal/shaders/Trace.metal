@@ -93,9 +93,10 @@ inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, float3 
 #endif
     // A light inside the shadow offset still illuminates the surface.
     if (dot(ls.wi,ng) <= 0.0f) return 0.0f;
-    float3 f = eval_opaque(m, n, wo, ls.wi);
+    float pdf;
+    float3 f = eval_opaque(m, n, wo, ls.wi, probs, ls.pdf > 0.0f ? &pdf : nullptr);
     if (max3(f) <= 0.0f) return 0.0f;
-    float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf_opaque(m,n,wo,ls.wi,probs)) : 1.0f;
+    float weight = ls.pdf > 0.0f ? power_heuristic(ls.pdf, pdf) : 1.0f;
     return f * ls.radiance * weight;
 }
 
@@ -107,7 +108,7 @@ inline float light_share(const device Light &l, const thread Mat &m, float3 p, f
     float share = light_guess(l, p, n, false);
     if (m.lam || m.rough > 0.4f || share <= 0.0f) return share;
     float3 wi = uint(l.pos.w) == 3u ? -l.dir.xyz : unit(l.pos.xyz - p);
-    return share * (1.0f + 3.0f * max3(eval_opaque(m, n, wo, wi)) / max(dot(n, wi), 0.05f));
+    return share * (1.0f + 3.0f * max3(eval_opaque(m, n, wo, wi, float3(0), nullptr)) / max(dot(n, wi), 0.05f));
 }
 
 inline float3 sample_diffuse(float3 n, thread Rng &rng) {
@@ -505,9 +506,9 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
             wi = sample_specular(m,n,wo,r>=probs.x+probs.y,u.x,u.y);
         }
         if (dot(wi,s.ng) <= 0.0f) return false;
-        pdf = pdf_opaque(m,n,wo,wi,probs);
+        float3 f = eval_opaque(m, n, wo, wi, probs, &pdf);
         if (pdf <= 1e-12f) return false;
-        beta *= eval_opaque(m,n,wo,wi) / pdf;
+        beta *= f / pdf;
     }
     opaque = true;
     o = po;
