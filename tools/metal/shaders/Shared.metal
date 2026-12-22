@@ -25,7 +25,7 @@ struct RawMat {
     uint4 images;       // 1-based colour, roughness, bump; w brush mode
     uint4 maps;         // clearcoat, normal map, slope mipmaps, two UNORM16 window tints
     long2 windowFaces;  // seeds for negative and positive wall normals
-    float4 texLow;      // xyz part centre residual, w bitcast mask of part-relative photo axes
+    float4 texLow;      // xyz centre residual, w bitcast photo axes
 };
 
 struct Mat {
@@ -64,8 +64,17 @@ struct World {
     float4 fog;       // xyz fog radiance, w fog_height
     float4 hdri;      // x rotation radians; studio sweep: y and z middle, w radius (0 = none)
     float4 room;      // xyz the way to the window of a photo's studio, 0 = no room
-    float4 indirect;  // short-path sky transmission
+    float4 indirect;  // xyz short-path sky transmission, w opaque ground
     uint4 image;      // width (0 = no HDRI), height, pixel offset, PDF scale (bitcast)
+};
+
+struct Lattice { float4 cell, offset; };
+struct Ground {
+    float4 projection; // xy centre-ray displacement, z height delta, w forward.z or zero
+    float4 phase;      // xyz periodic offsets, w nonzero for relative coordinates (subpixel bits for ripples)
+    float4 rings;      // xy wood axis offset, z radius, w reduced radius
+    float4 ripple[3];  // split camera steps and forward
+    Lattice boards, pattern[9], wear[7], rough[5];
 };
 
 struct Config {
@@ -78,8 +87,10 @@ struct Config {
     uint4 counts;   // ground material (0xffffffff = none), lights, emitters, triangles
     uint4 options;  // seed low, seed high, all opaque, transparent background
     World world;
-    float4 posLow;  // camera position remainder after conversion to float
-    float4 origin;  // xyz scene origin, w opaque ground
+    float4 posLow;  // camera position remainder, w fractional horizon row (bitcast Q0.32)
+    float4 forwardLow; // forward vector remainder
+    float4 origin;  // scene origin, w integer horizon row or -1
+    Ground ground;
 };
 
 struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };

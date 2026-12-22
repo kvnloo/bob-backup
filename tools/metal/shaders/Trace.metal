@@ -11,7 +11,7 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     bool rest = raw.detail.x != 0.0f;
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
-    if (!rest && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
+    if (!rest && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
     const device float4 *v = sc.vertices + 3u * tri;
     const device float4 *r = sc.edges + 3u * (as_type<uint>(sc.attrs[tri].n1.w) & 0x7fffffffu);
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
@@ -33,14 +33,15 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             sheet.v = unit_or_z(turn < 0.0f ? -v : v);
         }
     }
-    if (!rest) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
+    if (!rest) return eval_material(raw, p, local, local, n, d, float4(d.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, sc.cfg->origin.xyz);
     float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
     sheet.u = to * (from * sheet.u);
     sheet.v = to * (from * sheet.v);
     float3 restLocal = a + r1*uv.x + r2*uv.y;
-    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
+    float3 restDir = to * (from * d);
+    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, restLocal, n, restDir, float4(restDir.xy,0,1e-9f), fp, sc.info, sc.pixels, sheet, float3(0));
     n = transpose(from) * (transpose(to) * n);
     if (raw.images.w) m.bt = transpose(from) * (transpose(to) * m.bt);
     return m;
@@ -173,6 +174,9 @@ struct Branch {
 
 // One path of a sample: the segment it is on, what it has gathered, and how many side ways it left for later.
 struct Path {
+    float3 cameraDelta;
+    uint4 screen;
+    uint2 disk;
     float3 o, d, L, beta, tint, extinction, albedo, normal;
     float pdf, blur, travel;
     float seg;          // how far along the ray the cutouts it has passed reach
@@ -323,44 +327,71 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
         return true;
     }
-    float3 point = s.p;
-    // Refine the texture lookup on the triangle plane without moving the next ray.
-    if (raw.images.z && s.tri != 0xffffffffu) {
-        float3 offset = bounce == 0 ? cfg.posLow.xyz : float3(0);
-        float residual = dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p - offset);
-        float slope = dot(s.ng, d);
-        if (abs(residual) < eps * abs(slope))
-            point += fma(d, float3(residual / slope), offset);
-    }
-    float3 local = point - raw.tex.xyz;
-    if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
-        // Add short ray displacements in part space before world rounding loses them.
-        local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
-        local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
-        if (raw.pattern.x != 0.0f) {
-            float4 plane = sc.attrs[s.tri].plane;
-            float residual = plane.w - dot(plane.xyz, local);
-            float slope = dot(plane.xyz, d);
-            if (abs(slope) > 1e-5f) local += d * (residual / slope);
-        }
-    }
-
-#ifdef BOB_FUR
     Mat m;
+#ifdef BOB_FUR
     if (s.strand) {
         m = strand_material(sc, s);
         s.tri = 0xffffffffu; // A strand index cannot identify a mesh face.
-    } else {
-        m = material_at(sc, raw, point, local, n, s.tri, d, fp, travel * cfg.params.z);
+    } else
+#endif
+    {
+        float3 point = s.p;
+        // Refine the texture lookup on the triangle plane without moving the next ray.
+        if (raw.images.z && s.tri != 0xffffffffu) {
+            float3 offset = bounce == 0 ? cfg.posLow.xyz : float3(0);
+            float residual = dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p - offset);
+            float slope = dot(s.ng, d);
+            if (abs(residual) < eps * abs(slope))
+                point += fma(d, float3(residual / slope), offset);
+        }
+        float3 local = point - raw.tex.xyz;
+        if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
+            // Add short ray displacements in part space before world rounding loses them.
+            local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
+            local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
+            if (raw.pattern.x != 0.0f) {
+                float4 plane = sc.attrs[s.tri].plane;
+                float residual = plane.w - dot(plane.xyz, local);
+                float slope = dot(plane.xyz, d);
+                if (abs(slope) > 1e-5f) local += d * (residual / slope);
+            }
+        }
+
+        float3 pattern = local;
+        float4 view = float4(d.xy, 0, 1e-9f);
+        constant Ground *ground = nullptr;
+        if (s.tri == 0xffffffffu && cfg.ground.phase.w != 0.0f) {
+            ground = &cfg.ground;
+            float4 proj = cfg.ground.projection;
+            if (bounce != 0 || passes != 0) {
+                pattern = float3(fma(d.xy, float2(s.t), (o.xy - cfg.pos.xy) - proj.xy), 0);
+            } else if (proj.w != 0.0f) {
+                // Subtract the centre ray analytically before projecting the pixel.
+                float3 v = path.cameraDelta * cfg.pos.w;
+                float2 shift = v.xy - cfg.forward.xy * (v.z / proj.w);
+                pattern = float3(shift * (proj.z / (proj.w + v.z)), 0);
+            } else {
+                float3 lens = cfg.forward.w > 0.0f || cfg.right.w > 0.0f ? path.cameraDelta : float3(0);
+                pattern = float3(lens.xy + d.xy * ((proj.z - lens.z) / d.z), 0);
+            }
+            if (bounce == 0 && raw.pattern.x == SH_RIPPLE && raw.pattern.y > 0.0f) {
+                view = ripple_view(cfg, path.screen, path.disk, d);
+            }
+        }
+        if (ground) {
+            Sheet sheet = {};
+            m = eval_material(raw, point, local, pattern, n, d, view, fp, sc.info, sc.pixels, sheet, cfg.origin.xyz, ground);
+        } else {
+            m = material_at(sc, raw, point, local, n, s.tri, d, fp, travel * cfg.params.z);
+        }
+#ifdef BOB_FUR
         m.strand = false;
 #ifdef BOB_AIR
         m.flake = false;
         if (sc.air->wet > 0.0f) n = wet(*sc.air, m, s.p + cfg.origin.xyz, n);
 #endif
-    }
-#else
-    Mat m = material_at(sc, raw, point, local, n, s.tri, d, fp, travel * cfg.params.z);
 #endif
+    }
     if (blur > 0.0f && m.transmission <= 0.0f) {
         m.rough = max(m.rough,blur);
 #ifdef BOB_FUR
@@ -591,25 +622,44 @@ __attribute__((noinline)) void trace_path(const thread Scene &sc, thread Path &p
 
 inline void camera_ray(constant Config &cfg, uint2 xy, float2 halfSize, thread Rng &rng, thread Path &path) {
     // Centre before adding jitter to retain subpixel precision.
-    float2 uv = (float2(xy) - halfSize + rng.pair()) / halfSize.y;
+    uint jitterX = rng.draw();
+    uint jitterY = rng.draw();
+    float2 jitter = float2(uniform01(jitterX), uniform01(jitterY));
+    float2 uv = (float2(xy) - halfSize + jitter) / halfSize.y;
     float3 delta = cfg.right.xyz * uv.x - cfg.up.xyz * uv.y;
+    uint2 disk = 0;
     float3 o = cfg.pos.xyz;
     float3 d = cfg.forward.xyz;
     if (cfg.forward.w > 0.0f) {
-        o += delta * cfg.forward.w;
+        delta *= cfg.forward.w;
+        o += delta;
     } else {
-        d += delta * cfg.pos.w;
+        d += fma(delta, float3(cfg.pos.w), cfg.forwardLow.xyz);
+        // Subtract before rounding. One lost jitter bit can skip a ground tile.
+        if (cfg.origin.w >= 0.0f && abs(d.z) < 0.01f) {
+            uint fraction = as_type<uint>(cfg.posLow.w);
+            float subpixel = float(max(fraction, jitterY) - min(fraction, jitterY)) * 0x1p-32f;
+            float rows = (cfg.origin.w - float(xy.y)) + (fraction < jitterY ? -subpixel : subpixel);
+            d.z = rows * (cfg.up.z * cfg.params.z);
+        }
         if (cfg.right.w > 0.0f) {
             // Project in camera-relative coordinates before rounding the lens origin.
-            float3 focus = d * (cfg.up.w / dot(d, cfg.forward.xyz));
-            float radius = cfg.right.w * 0.5f * sqrt(rng.f());
-            float angle = 2.0f * PI * rng.f();
-            float3 lens = radius * (cfg.right.xyz*cos(angle) + cfg.up.xyz*sin(angle));
-            o += lens;
-            d = focus - lens;
+            float focus = cfg.up.w / dot(d, cfg.forward.xyz);
+            disk.x = rng.draw();
+            float radius = cfg.right.w * 0.5f * sqrt(uniform01(disk.x));
+            // Reduce to the nearest half turn before converting to float.
+            disk.y = rng.draw();
+            float angle = float(as_type<int>(disk.y << 1)) * 0x1p-32f;
+            if (disk.y + 0x40000000u >= 0x80000000u) radius = -radius;
+            delta = radius * (cfg.right.xyz*cospi(angle) + cfg.up.xyz*sinpi(angle));
+            o += delta;
+            d = fma(d, float3(focus), -delta);
         }
         d = unit(d);
     }
+    path.cameraDelta = delta;
+    path.screen = uint4(xy, jitterX, jitterY);
+    path.disk = disk;
     path_start(path, o, d);
 }
 

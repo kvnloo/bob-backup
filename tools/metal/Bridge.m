@@ -306,7 +306,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (!shader_source || !buffers || !settings || !rgba || !timings)
             return fail(err, @"Invalid Metal bridge arguments");
         memset(timings, 0, sizeof(*timings));
-        if (!buffers[0].bytes || buffers[0].length < 20 * 16)
+        if (!buffers[0].bytes || buffers[0].length < 71 * 16)
             return fail(err, @"Missing Metal scene configuration");
         // Config.frame and Config.counts follow five float4s in Shared.metal.
         uint32_t layout[8];
