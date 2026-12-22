@@ -75,6 +75,10 @@ class EmptyRender(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("nothing to render", r.stderr)
 
+    def test_size_limit_includes_the_minimum_width(self):
+        r = self.run_bob("render", "--out", self.dir / "a.png", "-", source="render(size=(1,4194305))\n")
+        self.assertIn("size is at most", r.stderr)
+
     def test_a_film_may_have_frames_without_a_part(self):
         for source in (GOES, COMES):
             for more in ("", ", transparent=true", ', shutter=0.5', ", ground=false"):

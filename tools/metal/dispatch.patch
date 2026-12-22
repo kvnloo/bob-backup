@@ -42,15 +42,6 @@
              "--json" => o.json = true,
              "--full" => {
                  o.json = true;
-@@ -676,7 +688,7 @@
-         };
-     }
-     sc.render.threads = sc.render.threads.min(256);
--    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
-+    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
-         return Err(fail(st("render: size is at most 8192x4096 pixels in all")));
-     }
-     if sc.render.spp > 1 << 16 {
 @@ -707,7 +719,7 @@
          return Err(m!("nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)").fail());
      }

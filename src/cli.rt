@@ -676,8 +676,15 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
         let same = it.time[0].floor() == at.floor();
         let (tex, images) = (std::mem::take(&mut it.scene.tex), std::mem::take(&mut it.scene.images));
         let uv = it.scene.uv_maps();
+        let r = &it.scene.render;
+        let layout = (r.width, r.height, r.transparent, r.spp);
         eval_loaded(it, src, o, at, n, fps).map_err(|e| words!(w!("frame "), at.to_usize(), w!(": "), e))?;
         let sc = &mut it.scene;
+        // Restore the frame settings before validating each shutter sample.
+        if at != at.floor() {
+            let r = &mut sc.render;
+            (r.width, r.height, r.transparent, r.spp) = layout;
+        }
         if same && uv == sc.uv_maps() && !images.is_empty() && tex.len() == sc.tex.len().plus(1) && sc.tex.iter().chain([&sc.world.hdri]).zip(tex.iter()).all(|(a, b)| is(a, b)) {
             sc.tex = tex;
             sc.images = images;
@@ -691,7 +698,7 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
         };
     }
     sc.render.threads = sc.render.threads.min(256);
-    if sc.render.width.saturating_mul(sc.render.height) > 1 << 25 {
+    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
         return Err(fail(st("render: size is at most 8192x4096 pixels in all")));
     }
     if sc.render.spp > 1 << 16 {
@@ -735,7 +742,8 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     let open = it.scene.render.shutter.min(rl(1.0));
     let moments = if open > rl(0.0) { (it.scene.render.spp / 2).max(1).min(32) } else { 1 };
     let r = &it.scene.render;
-    let (look, mut air) = ((r.width, r.height, r.transparent, r.spp.plus(moments).minus(1) / moments), it.scene.air);
+    let spp = r.spp.plus(moments).minus(1) / moments;
+    let mut air = it.scene.air;
     let mut sum = Vec::new();
     let mut j = 0;
     loop {
@@ -746,8 +754,7 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
             let r = &mut sc.render;
             // What falls crosses the air for its part of the time.
             r.shutter = open / moments.f64();
-            // One picture: its size, its samples, and whether it snows, stay as at its start.
-            (r.width, r.height, r.transparent, r.spp) = look;
+            r.spp = spp;
             if (sc.air.much > rl(0.0)) != (air.much > rl(0.0)) {
                 air.t = at / fps.f64();
                 sc.air = air;
