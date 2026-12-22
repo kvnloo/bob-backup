@@ -83,7 +83,7 @@ inline float2 aniso_dg(float3 n, float3 h, float3 v, float a, thread const Mat &
 inline float3 eval_opaque(thread const Mat &m, float3 n, float3 wo, float3 wi) {
     float nl = dot(n, wi), nv = dot(n, wo);
     if (nl <= 0.0f || nv <= 0.0f) return float3(0.0f);
-    if (m.lam) return m.base * (nl / PI);
+    if (m.lam) return float3(nl / PI);
 
     float3 h = unit(wo + wi);
     float vh = saturate(dot(wo, h));
@@ -166,19 +166,13 @@ inline float3 ggx_sample_vndf(float3 n, float3 t, float3 b, float3 wo,
     float l2 = dot(vh.xy, vh.xy);
     float3 t1 = l2 > 0.0f ? float3(-vh.y, vh.x, 0.0f) * rsqrt(l2) : float3(1.0f, 0.0f, 0.0f);
     float3 t2 = cross(vh, t1);
-    float r = sqrt(u1), phi = 2.0f * PI * u2;
+    // Keep the angle in [-pi, pi]. Negating the radius cancels the half turn.
+    float r = -sqrt(u1), phi = fma(2.0f * PI, u2, -PI);
     float p1 = r * cos(phi);
     float s = 0.5f * (1.0f + vh.z);
     float p2 = mix(sqrt(max(1.0f - p1 * p1, 0.0f)), r * sin(phi), s);
     float3 nh = t1 * p1 + t2 * p2 + vh * sqrt(max(1.0f - p1 * p1 - p2 * p2, 0.0f));
     return unit(t * (ax * nh.x) + b * (ay * nh.y) + n * max(nh.z, 0.0f));
-}
-
-inline float3 dielectric_normal(float3 n, float3 wo, float a, thread Rng &rng) {
-    float3 t, b;
-    onb(n, t, b);
-    float2 u = rng.pair();
-    return ggx_sample_vndf(n, t, b, wo, a, a, u.x, u.y);
 }
 
 inline float3 sample_specular(thread const Mat &m, float3 n, float3 wo, bool coat, float u1, float u2) {

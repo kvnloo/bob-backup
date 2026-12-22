@@ -276,15 +276,19 @@ def main():
         for name, genus in [("bevelled", 0), ("cutout", 1), ("plate", 5)]:
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
+
+        def fixture(name, size, spp, source):
+            scene = tmp / f"{name}.pipe"
+            scene.write_text(source)
+            compare(scene, size, spp)
+
         compare(SPHERES, "480x270", 16, repeat=True)
         # Manual exposure skips metering, but photo autofocus still traces CPU rays.
-        focus = tmp / "autofocus.pipe"
-        focus.write_text("""
+        fixture("autofocus", "16x12", 2, """
 part = box(1) | mat(emissive=(1,0.5,0.2),emission=1)
 camera((0,-3,0),(0,0,0),fov=35)
 photo(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=1,lens=0)
 """)
-        compare(focus, "16x12", 2)
         # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
         clear = tmp / "transparent.pipe"
         for denoise in ("false", "true"):
@@ -356,6 +360,14 @@ render(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=0)
 
         check(textured(f'"{gray}"') == textured(f'"{hdr}" if t == 0 else "{gray}"'),
               "stale PNG colour conversion during motion blur")
+
+        # Exercise repeated scattering without denoising away differences.
+        fixture("rough_glass", "48x32", 4, """
+ball = sphere(1, segs=24, rings=16, at=(0,0,1)) | mat("glass", roughness=1)
+ground(shader="checker", scale=2)
+camera((0,-3,1.3),(0,0,1),fov=40)
+render(threads=1,bounces=6,bloom=0,denoise=false)
+""")
 
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)

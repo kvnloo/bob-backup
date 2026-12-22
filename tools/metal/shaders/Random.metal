@@ -1,5 +1,5 @@
 // The same Owen-scrambled Sobol pairs as Bob (math.rs). The fallback PCG
-// stream persists across batches, so changing their size doesn't change noise.
+// stream restarts per sample, independent of previous path lengths.
 inline uint hash32(uint x) {
     x = (x ^ (x >> 16)) * 0x7feb352du;
     x = (x ^ (x >> 15)) * 0x846ca68bu;
@@ -15,19 +15,19 @@ inline uint scramble(uint v, uint seed) {
 }
 
 struct Rng {
-    ulong state, inc;
+    ulong state, inc, initial;
     uint key, idx, dim, next;
 
-    void init(uint2 raw, uint pixel, uint first, uint2 saved) {
+    void init(uint2 raw, uint pixel) {
         ulong seed = ((ulong(raw.y) << 32) | raw.x) * 0x9E3779B97F4A7C15ul ^ pixel;
         inc = 2ul * (pixel + 1u) + 1ul;
         key = uint(seed ^ (seed >> 32));
-        state = (first == 0) ? (inc + seed) * 6364136223846793005ul + inc
-                             : (ulong(saved.y) << 32) | saved.x;
+        initial = (inc + seed) * 6364136223846793005ul + inc;
         next = 0u;
     }
     void start(uint sampleIndex) {
-        idx = sampleIndex;
+        state = initial + ulong(sampleIndex) * 0x9E3779B97F4A7C15ul;
+        idx = reverse_bits(sampleIndex);
         dim = 0u;
     }
     float f() {
@@ -38,7 +38,7 @@ struct Rng {
                 u = next;
             } else {
                 uint ps = hash32(key ^ hash32(d));
-                uint z = reverse_bits(scramble(reverse_bits(idx), ps));
+                uint z = reverse_bits(scramble(idx, ps));
                 uint y = z;
                 y ^= (y >> 1) & 0x55555555u;
                 y ^= (y >> 2) & 0x33333333u;
