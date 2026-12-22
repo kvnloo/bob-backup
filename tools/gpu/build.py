@@ -200,9 +200,9 @@ def prepare(work, windows):
           "        return Some(f);\n    }\n"
           "    // Hidden, unless something of it may look out past what hides it.\n"),
          # As the tree of the triangles, Bob's own of the strands is only for measuring the light.
-         ("    c.hair = Bvh::build(tris, attrs, true);",
+         ("    c.hair = Bvh::build(tris, attrs, true, &mut Vec::new());",
           "    c.hair = if c.bvh.quads.is_empty() {\n        Bvh { wides: Vec::new(), quads: Vec::new(), tris, attrs, hair: true }\n"
-          "    } else {\n        Bvh::build(tris, attrs, true)\n    };"))
+          "    } else {\n        Bvh::build(tris, attrs, true, &mut Vec::new())\n    };"))
     edit(work / "cli.rs",
          ("    let nset = o.sets.len();\n    let mut r = Ok(());\n",
           "    if o.metal && exts.iter().any(|e| e == \"png\") {\n        if let Some(r) = render::halves(&scripts, vs.len(), &exts) {\n            return r.map_err(fail);\n        }\n    }\n"

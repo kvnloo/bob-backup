@@ -315,6 +315,24 @@ photo(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=1,lens=0)
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
         print("PASS straight alpha, sample batches and unfiltered coverage")
 
+        # A third box can reorder the BVH and trigger automatic material variation. Keep the wall fixed.
+        def lit_wall(extra=""):
+            scene = tmp / "emitter.pipe"
+            scene.write_text("""
+wall = box(4,1,4,at=(0,0.5,0)) | mat(vary=0)
+lamp = box(0.4,0.4,0.4,at=(0,-1,1)) | mat(emissive=(1,1,1),emission=10)
+world(color=(0,0,0))
+camera((0,-2,0),(0,0,0),fov=35)
+render(threads=1,ground=false,bounces=1,denoise=false,bloom=0,exposure=1)
+""" + extra)
+            render(scene, "cpu", "16x12", 2)
+            return rgb(tmp / "cpu.png", "16x12")
+
+        wall = lit_wall()
+        check(max(wall) > min(wall), "expected a lit wall")
+        hidden = lit_wall("hidden = box(0.2,0.2,0.2,at=(0,-1,1))")
+        check(wall == hidden, "hidden geometry changed emitter sampling")
+
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
