@@ -47,7 +47,8 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
     return m;
 }
 
-inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng &rng) {
+inline LightSample emissive_sample(const thread Scene &sc, const thread Hit &s, float eps,
+                                   thread Rng &rng, thread uint &target) {
     float total = sc.cfg->params.w;
     Emitter e = sc.emitters[sample_cdf(sc.emitters, sc.cfg->counts.z, rng.draw())];
     const device float4 *v = sc.vertices + e.tri * 3u;
@@ -56,7 +57,7 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     // Sample relative to the hit so a large translation cannot round away the offset.
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz;
     float3 offset = e1 * (u * (1.0f - r)) + e2 * (u * r);
-    float3 dv = (v[0].xyz - p) + offset;
+    float3 dv = (v[0].xyz - s.p) + offset;
     float dsq = dot(dv,dv);
     if (dsq < 1e-12f) return {};
     float dist = sqrt(dsq);
@@ -64,6 +65,17 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
     float3 ng = sc.attrs[e.tri].plane.xyz;
     float co = -dot(ng,wi);
     if (co <= 1e-6f) return {};
+    // The shadow offset can move the emitter just inside the shadow segment.
+    // Test in offset space before the two distances round to the same float.
+    float shift = -dot(ng, s.ng) * eps;
+    float height = -dot(ng, dv);
+    if (shift <= height * 1e-5f) {
+        target = e.tri;
+    } else if (sc.cfg->options.z && shift < height - 1e-7f * co) {
+        float3 hit = offset + (s.ng * eps - dv * (shift / height));
+        float a = dot(cross(hit, e2), ng), b = dot(cross(e1, hit), ng);
+        if (a > 0.0f && b > 0.0f && a + b < dot(cross(e1, e2), ng)) return {};
+    }
     float pdf = e.lum * dsq / (total * co);
     const device RawMat &raw = sc.materials[e.mat];
     float3 le = raw.emission.xyz;
@@ -77,15 +89,15 @@ inline LightSample emissive_sample(const thread Scene &sc, float3 p, thread Rng 
 
 // The light of one source on the surface, if nothing is in the way along wi up to dist.
 inline float3 direct_sample(const thread Scene &sc, const thread Mat &m, const thread Hit &s,
-                            float3 n, float3 wo, float3 probs,
-                            thread Rng &rng, uint index, thread float3 &wi, thread float &dist) {
+                            float eps, float3 n, float3 wo, float3 probs,
+                            thread Rng &rng, uint index, thread float3 &wi, thread float &dist, thread uint &target) {
     LightSample ls;
     if (index < sc.cfg->counts.y) {
         ls = sample_light(sc.lights[index], s.p, rng);
     } else if (index == sc.cfg->counts.y && sc.cfg->world.image.x != 0u) {
         ls = sample_env(sc.cfg->world, rng, sc.pixels);
     } else {
-        ls = emissive_sample(sc,s.p,rng);
+        ls = emissive_sample(sc,s,eps,rng,target);
     }
     wi = ls.wi;
     dist = ls.dist;
@@ -169,7 +181,7 @@ inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat
 
 struct Branch {
     float3 origin, direction, weight, extinction;
-    uint bounce;
+    uint bounce, source;
 };
 
 // One path of a sample: the segment it is on, what it has gathered, and how many side ways it left for later.
@@ -181,7 +193,7 @@ struct Path {
     float pdf, blur, travel;
     float seg;          // how far along the ray the cutouts it has passed reach
     uint passes;        // and how many those were
-    uint bounce, queued, splits;
+    uint bounce, queued, splits, source;
     bool guide, opaque;
     bool missed;        // nothing but a transparent background in this sample
 #ifdef BOB_FUR
@@ -202,6 +214,7 @@ inline void path_start(thread Path &path, float3 o, float3 d) {
     path.beta = path.tint = 1.0f;
     path.pdf = path.blur = path.travel = path.seg = 0.0f;
     path.passes = path.bounce = path.queued = path.splits = 0u;
+    path.source = 0xffffffffu;
     path.guide = true;
     path.opaque = path.missed = false;
 #ifdef BOB_FUR
@@ -223,11 +236,11 @@ inline bool path_hit(const thread Scene &sc, thread Path &path, thread Hit &s, t
     uint bounce = path.bounce;
     bool guide = path.guide, opaque = path.opaque;
 #ifdef BOB_AIR
-    bool found = path.flake > 0.0f || surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    bool found = path.flake > 0.0f || surface(sc, o, d, 1e30f, s, seg + 1e-7f, path.source);
     if (path.flake > 0.0f) air_hit(sc, o, d, path.flake, s);
     path.flake = 0.0f;
 #else
-    bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f);
+    bool found = surface(sc, o, d, 1e30f, s, seg + 1e-7f, path.source);
 #endif
     float dist = found ? s.t - seg : 1e30f;
     float3 start = o + d * seg;
@@ -315,11 +328,6 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
     uint most = cfg.frame.w;
     float eps = epsilon_at(s.p + cfg.origin.xyz);
-    // A distant hit can round behind the surface by more than the shadow offset.
-    if (s.tri != 0xffffffffu && s.t * 1e-6f > eps) {
-        s.p += s.ng * dot(s.ng, sc.vertices[3u*s.tri].xyz - s.p);
-        eps = epsilon_at(s.p + cfg.origin.xyz);
-    }
     float dist = s.t - seg;
     if (!cfg.options.z && raw.sssColor.w > 0.0f &&
         (raw.color.w == 0.0f || rng.draw() > as_type<uint>(raw.sssExtinction.w))) {
@@ -466,7 +474,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
             if (attempt == 0 && !opaque && smooth && splits < 3u && fr > 0.0f && fr < 1.0f
                 && c2 >= 0.0f && dot(reflected,s.ng) > 0.0f && dot(transmitted,s.ng) < 0.0f) {
                 ++queued;
-                path.split = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1};
+                path.split = {s.p+reflected*eps, reflected, beta*fr, extinction, bounce+1, s.tri};
                 ++splits;
                 beta *= 1.0f-fr;
                 nd = transmitted;
@@ -490,6 +498,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
                 tint *= m.base;
             }
         }
+        path.source = s.tri;
         o = s.p + d*eps;
         pdf = 0.0f;
         ++bounce;
@@ -539,12 +548,13 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
 #ifdef BOB_FUR
         if (few && j < lights && j != pick) continue;
 #endif
-        float3 light = beta * direct_sample(sc,m,s,n,wo,probs,rng,j,way,dist);
+        uint target = 0xffffffffu;
+        float3 light = beta * direct_sample(sc,m,s,eps,n,wo,probs,rng,j,way,dist,target);
 #ifdef BOB_FUR
         if (few && j < lights) light *= float(lights);
 #endif
         if (max3(light) <= 0.0f) continue;
-        light *= visibility(sc, po, way, dist, s.tri);
+        light *= visibility(sc, po, way, dist, s.tri, target);
         // One light in place of many counts for them only after the limit.
         if (max3(light) > 0.0f) L += limit_energy(light, bounce >= 1 ? cfg.params.y : 0.0f) * many;
     }
@@ -573,6 +583,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         beta *= f / pdf;
     }
     opaque = true;
+    path.source = 0xffffffffu;
     o = po;
     d = wi;
     if (++bounce > 3) {
@@ -600,6 +611,7 @@ inline void path_turn(thread Path &path, const thread Branch &branch) {
     path.beta = branch.weight;
     path.extinction = branch.extinction;
     path.bounce = branch.bounce;
+    path.source = branch.source;
     path.pdf = path.blur = path.seg = 0.0f;
     path.passes = 0u;
     path.opaque = path.guide = false;

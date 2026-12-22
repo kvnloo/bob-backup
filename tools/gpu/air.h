@@ -88,8 +88,11 @@ __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d
         LightSample ls = {};
         bool sun = !glow && uint(sc.lights[j].pos.w) == 3u;
         float3 at = o;
+        uint target = 0xffffffffu;
         if (glow) {
-            ls = emissive_sample(sc, o, rng);
+            Hit source = {};
+            source.p = o;
+            ls = emissive_sample(sc, source, 0.0f, rng, target);
             if (ls.dist <= 0.0f) continue;
             at = o + ls.wi * ls.dist;
         } else if (!sun) at = sc.lights[j].pos.xyz;
@@ -119,7 +122,7 @@ __attribute__((noinline)) float3 halo(const thread Scene &sc, float3 o, float3 d
         float thick = fog * (w.fog.w > 0.0f ? exp(-pos.z / w.fog.w) : 1.0f) * (0.4f + 1.2f * mat_noise(q * float3(0.7f, 0.7f, 1.2f)).w);
         if (a.low > 0.0f) thick += 2.5f * a.low * exp(-pos.z * a.unit / AIR_LOW) * streaks(a, pos);
         k *= many * thick * exp(-murk(fog, w.fog.w, world, d, t) - murk(a.low, AIR_LOW / a.unit, world, d, t)) * ahead(dot(ls.wi, d), 0.5f);
-        if (k * max3(ls.radiance) > 0.0f) sum += ls.radiance * k * visibility(sc, p, ls.wi, ls.dist, 0xffffffffu);
+        if (k * max3(ls.radiance) > 0.0f) sum += ls.radiance * k * visibility(sc, p, ls.wi, ls.dist, 0xffffffffu, target);
     }
     return sum;
 }
