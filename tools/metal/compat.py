@@ -142,8 +142,8 @@ fn bob_usage()""")
         before, source, after = re.split(r"(?ms)(^pub fn render\b.*?^\})", source)
         hook("clock: &dyn Fn() -> Real", r"metal: bool, \g<0>", prefix="")
         hook("held: &mut Held) -> Image", "held: &mut Held) -> Result<Image, String>", prefix="")
-        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && last && moment == 0;")
-        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { gpu::check_bounds(plo, phi)?; }")
+        hook("let rs = &sc.render;", r"\g<0>\n    let metal = metal && last && moment == 0;\n    let mut metal_bounds = Vec::new();")
+        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { metal_bounds.push(if bent { extent(&m.verts) } else { (plo, phi) }); }")
         binding(r"\w+", lambda head, build: head + """if metal
         && !(rs.photo && sc.camera.focus <= rl(0.0) && rs.frames <= rl(1.0))
         && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {
@@ -155,7 +155,7 @@ fn bob_usage()""")
         binding("exp", lambda head, value: head + value + """;
     if metal {
     %s
-        return gpu::render(&ctx, &cam, rs, [w, h, spp], exp, bl, nlights);
+        return gpu::render(&ctx, &cam, &metal_bounds, rs, [w, h, spp], exp, bl, nlights);
     }""" % binding("bl"))
         hook("Image { w, h, rgb, a, stats }", '    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })')
         source = before + source + after + "\nmod gpu;\npub use gpu::{device, program};\n"

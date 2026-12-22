@@ -343,6 +343,13 @@ camera((0,-4,1),(0,0,0),fov=50)
 render(threads=1,bounces=4,bloom=0,denoise=false)
 """)
 
+        # Share one photo across two tile scales far from the world origin.
+        direct("translated_photo", '(1048576,-1,0),(1048576,0,0),fov=20',
+            f'left = box(1,1,2,at=(1048575.5,0.5,0)) | mat(texture="{hdr}",tscale=0.39)',
+            f'right = box(1,1,2,at=(1048576.5,0.5,0)) | mat("steel",bump_tex="{hdr}",rough_tex="{hdr}",tscale=0.27,bump=0.8)',
+            'sun((0.3,1,0.2),angle=0,strength=3)',
+        )
+
         def reflection(strength):
             return f"""
 mirror = box(4,1,4,at=(0,0.5,0)) | mat("chrome",roughness=0.1)
@@ -388,6 +395,59 @@ ground(shader="checker", scale=2)
 camera((0,-3,1.3),(0,0,1),fov=40)
 render(threads=1,bounces=6,bloom=0,denoise=false)
 """)
+        fixture("glass_on_ground", "192x120", 16, """
+slab = box(4,4,0.5,z0=0) | mat("glass")
+ground(color=(0.8,0.3,0.1), shader="checker", scale=2)
+world(color=(0.3,0.4,0.7))
+sun((0.2,0.1,-1), strength=3)
+camera((1,-4,4),(0,0,0),fov=36)
+""")
+        direct("distant_wall", '(1024,-1024,0),(0,0,0),fov=0.01',
+            'wall = box(2,1,2,at=(0,0.5,0))',
+            'sun((1,1,0),strength=3)', size="64x32", spp=8,
+        )
+        # A wide face must receive the blocker's shadow without shadowing itself.
+        direct("wide_wall", '(0,-1,0),(0,0,0),fov=20',
+            'wall = box(131072,1,131072,at=(0,0.5,0)) | rot(0,0,31,origin=(0,0,0))',
+            'shade = box(0.13,0.05,1,at=(0.38,-0.4,0))',
+            'sun((-1,1,0),angle=0,strength=3)',
+        )
+        # A short focus distance loses precision when added to a large camera position.
+        fixture("translated_lens", "32x20", 4, """
+wall = box(0.5,0.5,0.5,at=(0,-1048575,0)) | mat("neon",color=(1,0,0),emission=2)
+world(top=(0,0,1),horizon=(0,0,0),bottom=(0,1,0))
+camera((0,-1048576,0),(0,-1048575,0),fov=50,aperture=0.01,focus=0.1)
+render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
+""")
+
+        # Preserve small cells across a large translation and on a cell boundary.
+        for x, scale in [(65536, 32), (0, 2048)]:
+            direct(f"checker_{scale}", f'({x+0.25},-1,0.2),({x},0,0),fov=20',
+                f'wall = box(4,1,4,at=({x},0.5,0)) | mat(shader="checker",scale={scale},color=(1,0,0),color2=(0,1,0))',
+                'sun((0,1,0),angle=0,strength=3)',
+            )
+
+        # Both the face normal and the part centre lose precision in world space.
+        direct("rotated_checker", '(65536,-1,0),(65536,0,0),fov=20',
+            'wall = box(3.3,1,3.3,at=(65536,0.5,0)) | rot(0,0,76,origin=(65536,0,0)) | mat(shader="checker",scale=128,color=(1,0,0),color2=(0,1,0))',
+            'sun((0,1,0),angle=0,strength=3)',
+        )
+
+        # Both sides of the rounded silhouette move if vertices round in world space.
+        direct("translated_edges", '(1048576,-1,0),(1048576,0,0),fov=20,aperture=0.1,focus=0.6',
+            'wall = box(0.4,1,1,at=(1048576,0.5,0)) | mat(round=0.07)',
+            'light("point",at=(1048576.19,-0.8,0),power=4,radius=0)',
+        )
+
+        # Straddle Bob's ground tolerance at distance 100 despite a tall off-camera part.
+        for microns in (8, 12):
+            direct(f"slab_{microns}", '(0,0,100),(0,0,0),fov=1',
+                f'slab = box(6,6,{microns}e-6,z0=0) | mat(color=(1,0,0))',
+                'tower = box(2,2,40,at=(15,15,20))',
+                'ground(color=(0,1,0))',
+                'sun((0,0,-1),angle=0,strength=3)',
+                ground=True,
+            )
 
         # Rounding the part centre before truncating the seed changes entire floors.
         direct("windows", '(-1,-7,4),(-1,3,4),fov=36',
@@ -418,6 +478,9 @@ camera((1,-4,3),(0,0,1),fov=32)
         for mode in ("spun", "sunburst"):
             sphere(mode, f'aniso=0.95, brush="{mode}"')
         sphere("rough_var", "aniso=0.95, rough_var=1")
+        # Empty geometry and material buffers, with a partial final sample batch.
+        fixture("sky", "17x11", 257, "world(color=(0.2,0.3,0.6))\nrender(ground=false,threads=1)\n")
+
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
@@ -499,10 +562,7 @@ render(size=(96,64), spp=4, frames=4, fps=12, exposure=0, threads=1)
                                   input="render(bloom=0.1)\n", text=True, capture_output=True, timeout=30)
             check(proc.returncode == 1 and "Metal bloom" in proc.stderr and not bad.exists(),
                   "oversized bloom should report an error")
-            # No triangles, multiple accumulation batches, and a partial final tile.
-            sky = tmp / "sky.pipe"
-            sky.write_text('world(color=(0.2,0.3,0.6))\nrender(ground=false)\n')
-            compare(sky, "93x55", 257)
+            # A partial final tile.
             compare(Path("examples/camera_lens.pipe"), "4121x31", 4)
             report = json.loads(Path("bench/results/blender.json").read_text())
             tasks = report["tasks"]

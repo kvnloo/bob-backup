@@ -162,7 +162,6 @@ inline void mat_windows(const device RawMat &m, float3 p, float3 n, float fp, th
 // ImageInfo.offset is a pixel offset, so a photo and the HDRI can share a buffer.
 inline float3 mat_texel(ImageInfo im, float2 uv, const device float4 *pixels) {
     uint2 size(im.width, im.height);
-    uv.y *= float(im.width) / float(im.height);
     float2 xy = float2(fract(uv.x), 1.0f - fract(uv.y)) * float2(size);
     float2 pos = clamp(xy - 0.5f, 0.0f, max(float2(size) - 1.001f, 0.0f));
     uint2 a = min(uint2(pos), size - 1u), b = min(a + 1u, size - 1u);
@@ -172,16 +171,13 @@ inline float3 mat_texel(ImageInfo im, float2 uv, const device float4 *pixels) {
                mix(pixels[row1 + a.x].xyz, pixels[row1 + b.x].xyz, t.x), t.y);
 }
 
-inline float3 mat_photo(ImageInfo im, const device float4 *pixels, float3 p,
-                        float3 offset, float3 n, float scale) {
+inline float3 mat_photo(ImageInfo im, const device float4 *pixels, float3 p, float3 weight) {
     if (!im.width || !im.height) return float3(0.0f);
-    p = p / scale + offset / float(im.width);
-    float3 weight = n*n;
-    weight *= weight;
+    float4 uv = float4(p.xy, p.yz * im.aspect) + im.phase;
     float3 c = 0.0f;
-    if (weight.x > 1e-3f) c += weight.x * mat_texel(im, p.yz, pixels);
-    if (weight.y > 1e-3f) c += weight.y * mat_texel(im, p.xz, pixels);
-    if (weight.z > 1e-3f) c += weight.z * mat_texel(im, p.xy, pixels);
+    if (weight.x > 1e-3f) c += weight.x * mat_texel(im, uv.yw, pixels);
+    if (weight.y > 1e-3f) c += weight.y * mat_texel(im, uv.xw, pixels);
+    if (weight.z > 1e-3f) c += weight.z * mat_texel(im, uv.xz, pixels);
     return c / max(weight.x + weight.y + weight.z, 1e-12f);
 }
 
@@ -225,7 +221,7 @@ inline void mat_finish(const device RawMat &m, float3 p, float fp, thread Mat &o
 }
 
 // Pattern space uses the part's bounding-box centre. Texture maps use world space.
-inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
+inline Mat eval_material(const device RawMat &m, float3 pw, float3 local, thread float3 &n,
                          float3 d, float fp, const device ImageInfo *info,
                          const device float4 *pixels) {
     Mat out;
@@ -235,7 +231,6 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
     out.rough = m.pbr.y;
     uint kind = uint(m.pattern.x);
     float bump = m.pattern.y;
-    float3 local = pw - m.tex.xyz;
     if (kind) {
         float3 p = local;
         float scale = m.secondary.w;
@@ -278,10 +273,10 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         out.base = mix(m.color.xyz, m.secondary.xyz, s) * (board.x * (1.0f - 0.8f*board.y));
         out.rough = mix(out.rough, 0.9f, board.y);
         if (kind == SH_ALPINE) {
-            float line = m.pattern.z != 0.0f ? m.pattern.z : m.tex.z + m.tex.w*0.35f;
+            float height = local.z - m.pattern.z;
             float rock = 1.0f - smoothstep(0.62f, 0.8f, n.z + (s - 0.5f)*0.3f);
             float snow = smoothstep(-0.03f, 0.03f,
-                (pw.z - line) / max(m.tex.w, 1e-9f) + (s - 0.5f)*0.2f)
+                height / max(m.tex.w, 1e-9f) + (s - 0.5f)*0.2f)
                 * smoothstep(0.45f, 0.65f, n.z + (s - 0.5f)*0.2f);
             float grain = mat_fbm(q*5.0f, 3).w;
             out.base = mix(mix(m.color.xyz * (0.7f + 0.6f*s),
@@ -335,23 +330,29 @@ inline Mat eval_material(const device RawMat &m, float3 pw, thread float3 &n,
         float variation = mat_fbm(mat_turn * local * 30.0f, 5).w;
         out.rough += m.edge.w * 0.3f * smoothstep(0.3f, 0.85f, variation);
     }
-    float tile = max(m.pattern.w, 1e-3f);
-    if (m.images.x > 0) {
-        float3 c = mat_photo(info[m.images.x-1], pixels, pw, 0.0f, n, tile);
-        out.base = c * m.color.xyz;
-        out.emit *= c;
-    }
-    if (m.images.y > 0) {
-        out.rough = lum(mat_photo(info[m.images.y-1], pixels, pw, 0.0f, n, tile));
-    }
-    if (m.images.z > 0 && bump != 0.0f) {
-        ImageInfo im = info[m.images.z-1];
-        float3 t, b;
-        onb(n, t, b);
-        float h = lum(mat_photo(im, pixels, pw, 0.0f, n, tile));
-        float dx = lum(mat_photo(im, pixels, pw, t, n, tile)) - h;
-        float dy = lum(mat_photo(im, pixels, pw, b, n, tile)) - h;
-        n = unit(n - (t*dx + b*dy)*bump);
+    if (any(m.images.xyz != 0u)) {
+        float3 weight = n*n;
+        weight *= weight;
+        float tile = m.pattern.w;
+        float3 uv = pw / tile;
+        if (m.images.x > 0) {
+            float3 c = mat_photo(info[m.images.x-1], pixels, uv, weight);
+            out.base = c * m.color.xyz;
+            out.emit *= c;
+        }
+        if (m.images.y > 0) {
+            out.rough = lum(mat_photo(info[m.images.y-1], pixels, uv, weight));
+        }
+        if (m.images.z > 0 && bump != 0.0f) {
+            ImageInfo im = info[m.images.z-1];
+            float3 t, b;
+            onb(n, t, b);
+            float stepUV = 1.0f / float(im.width);
+            float h = lum(mat_photo(im, pixels, uv, weight));
+            float dx = lum(mat_photo(im, pixels, uv + t*stepUV, weight)) - h;
+            float dy = lum(mat_photo(im, pixels, uv + b*stepUV, weight)) - h;
+            n = unit(n - (t*dx + b*dy)*bump);
+        }
     }
     out.metallic = saturate(out.metallic);
     out.rough = clamp(out.rough, 0.02f, 1.0f);
