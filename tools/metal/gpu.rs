@@ -166,6 +166,31 @@ fn light(l: &RLight) -> [F4; 7] {
     ]
 }
 
+#[test]
+fn sampler_lanes_wrap_with_overflow_checks() {
+    use super::lanes::u32x8;
+    let counts = [0, 1, 16, 31, 32, 33, 63, u32::MAX];
+    let n = u32x8::from_array(counts);
+    let max = u32x8::splat(u32::MAX);
+    assert_eq!(((max * max) << n).to_array(), counts.map(|i| 1u32.wrapping_shl(i)));
+    assert_eq!(((max + max) >> n).to_array(), counts.map(|i| (u32::MAX - 1).wrapping_shr(i)));
+}
+
+#[test]
+fn fallback_stream_depends_on_sample_index_not_previous_draws() {
+    let first = |sample, previous_draws| {
+        let mut rng = super::Rng::new(42, 7);
+        rng.start(0);
+        for _ in 0..previous_draws {
+            rng.next_u32();
+        }
+        rng.start(sample);
+        rng.next_u32()
+    };
+    assert_eq!(first(1, 1), first(1, 7));
+    assert_ne!(first(1, 1), first(2, 1));
+}
+
 // Avoid silently turning a small object at a large world offset into a line. One that only comes out
 // flat was thin already, as a plate turned by a hair, and looks the same.
 pub(super) fn check_bounds(lo: V3, hi: V3) -> Result<(), String> {

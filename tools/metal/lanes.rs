@@ -7,7 +7,6 @@ use std::ops::{Add, AddAssign, BitAnd, BitOr, BitXor, BitXorAssign, Div, Mul, Mu
 pub(super) type f32x8 = Lanes<8, f32>;
 pub(super) type f64x2 = Lanes<2>;
 pub(super) type f64x4 = Lanes<4>;
-/// Its sums and products wrap, as the build has no overflow checks (`-O` without `-C overflow-checks`).
 pub(super) type u32x8 = Lanes<8, u32>;
 pub(super) type u8x32 = Lanes<32, u8>;
 
@@ -49,26 +48,27 @@ impl<const N: usize> Mask<N> {
 }
 
 macro_rules! binary {
-    ($ty:ident, $trait:ident, $method:ident, $op:tt) => {
-        impl<const N: usize, T: Copy + $trait<Output = T>> $trait for $ty<N, T> {
+    ($trait:ident, $method:ident, $($ty:ty => $op:ident),+) => {$(
+        impl<const N: usize> $trait for Lanes<N, $ty> {
             type Output = Self;
-            fn $method(self, b: Self) -> Self { Self(from_fn(|i| self.0[i] $op b.0[i])) }
+            fn $method(self, b: Self) -> Self { Self(from_fn(|i| self.0[i].$op(b.0[i]))) }
         }
-    };
+    )+};
 }
-binary!(Lanes, Add, add, +);
-binary!(Lanes, Sub, sub, -);
-binary!(Lanes, Mul, mul, *);
-binary!(Lanes, Div, div, /);
-binary!(Lanes, BitAnd, bitand, &);
-binary!(Lanes, BitOr, bitor, |);
-binary!(Lanes, BitXor, bitxor, ^);
-binary!(Lanes, Shl, shl, <<);
-binary!(Lanes, Shr, shr, >>);
+// Like portable SIMD, the sampler wraps even with overflow checks enabled.
+binary!(Add, add, f32 => add, f64 => add, u32 => wrapping_add);
+binary!(Sub, sub, f32 => sub, f64 => sub);
+binary!(Mul, mul, f32 => mul, f64 => mul, u32 => wrapping_mul);
+binary!(Div, div, f32 => div, f64 => div);
+binary!(BitAnd, bitand, u32 => bitand);
+binary!(BitOr, bitor, u32 => bitor);
+binary!(BitXor, bitxor, u32 => bitxor);
+binary!(Shl, shl, u32 => wrapping_shl);
+binary!(Shr, shr, u32 => wrapping_shr);
 
 macro_rules! assign {
     ($trait:ident, $method:ident, $of:ident, $op:tt) => {
-        impl<const N: usize, T: Copy + $of<Output = T>> $trait for Lanes<N, T> {
+        impl<const N: usize, T: Copy> $trait for Lanes<N, T> where Self: $of<Output = Self> {
             fn $method(&mut self, b: Self) { *self = *self $op b; }
         }
     };
