@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from statistics import median
 
-png_read = runpy.run_path("tools/mcp/bob-mcp.py")["png_read"]
+mcp = runpy.run_path("tools/mcp/bob-mcp.py")
 SPHERES = Path("examples/material_spheres.pipe")
 ISSUE_34 = """
 bevelled = box(4,2,0.4) | bevel(vertical,0.3,segs=6)
@@ -106,7 +106,7 @@ def check(ok, message):
 
 def rgb(path, size, *, alpha=False):
     expected = 4 if alpha else 3
-    w, h, channels, _, rows = png_read(path.read_bytes())
+    w, h, channels, _, rows = mcp["png_read"](path.read_bytes())
     pixels = b"".join(rows)
     check(f"{w}x{h}" == size and channels == expected and len(pixels) == w*h*channels, f"invalid image {path}")
     return pixels
@@ -293,6 +293,33 @@ def main():
             check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
         print("PASS straight alpha, sample batches and unfiltered coverage")
+
+        # A striped RGBE map makes lost rotation visible in the sky and its lighting.
+        hdr = tmp / "stripes.hdr"
+        row = bytes([2, 2, 0, 8, 8] + [255, 0] * 4 + [136, 32, 136, 16, 136, 129])
+        hdr.write_bytes(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n" + row * 4)
+
+        def shutter(source):
+            scene = tmp / "shutter.pipe"
+            scene.write_text(source + "render(shutter=1)\n")
+            render(scene, "cpu", "24x16", 4)
+            return rgb(tmp / "cpu.png", "24x16")
+
+        # Same paths, but a data map becomes a colour texture before the first sample.
+        gray = tmp / "gray.png"
+        gray.write_bytes(mcp["png_write"](2, 2, 3, 2, [bytes([128] * 6)] * 2))
+
+        def textured(color):
+            return shutter(f"""
+other = box(1,at=(0,5,0)) | mat(rough_tex="{hdr}",bump_tex="{gray}")
+wall = box(4,1,4) | mat(texture={color},emissive=(1,1,1),emission=1)
+camera((0,-2,0),(0,0,0),fov=35)
+render(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=0)
+""")
+
+        check(textured(f'"{gray}"') == textured(f'"{hdr}" if t == 0 else "{gray}"'),
+              "stale PNG colour conversion during motion blur")
+
         layers = tmp / "layers.pipe"
         layers.write_text(LAYERS)
         render(layers, "gpu", "64x64", 4)
@@ -346,6 +373,7 @@ render(size=(96,64), spp=4, frames=4, fps=12)
                 ("bad.png", "k = missing() if frame == 2 else frame\n" + script, "frame 2:", 2),
                 ("missing/out.png", "k = missing() if frame == 1 else frame\n" + script, "writing", 0),
                 ("limit.png", "render(bloom=1, frames=4, size=(8,16385))\n", "Metal bloom", 0),
+                ("missing_texture.png", 'wall = box(1) | mat(bump_tex="")\nrender(frames=2)\n', "non-empty texture path", 0),
             ]:
                 failed = subprocess.run([binary, "render", "--gpu", "--out", tmp / path, "-"],
                                         input=source, text=True, capture_output=True, timeout=30)

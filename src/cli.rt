@@ -501,29 +501,44 @@ fn numbered(path: &str, k: usize) -> String {
 /// the environment.
 #[unconfined]
 fn load_images(sc: &mut Scene) -> Result<(), String> {
-    if !sc.images.is_empty() {
-        return Ok(());
-    }
-    // Only the optional environment may be empty. Skipping a map shifts every later index.
-    if sc.tex.iter().any(|f| f.trim().is_empty()) {
-        return Err(st("expected a non-empty texture path"));
-    }
-    sc.tex.put(st(&sc.world.hdri));
     let small = sc.uv_maps();
+    let cached = !sc.images.is_empty();
+    if !cached {
+        // Only the optional environment may be empty. Skipping a map shifts every later index.
+        if sc.tex.iter().any(|f| f.trim().is_empty()) {
+            return Err(st("expected a non-empty texture path"));
+        }
+        sc.tex.put(st(&sc.world.hdri));
+    }
+    let mut color = [false; 256];
+    if sc.tex.len() > 1 {
+        let ground = &sc.render.ground_mat;
+        color[ground.ti[0] as usize] = true;
+        for (_, m) in &sc.parts {
+            color[m.mat.ti[0] as usize] = true;
+        }
+    }
     for (i, f) in sc.tex.iter().enumerate() {
         if !f.is_empty() {
+            let srgb = i < 255 && *color.at(i.plus(1));
+            if cached {
+                // A shutter sample can change how a picture is used without changing its path.
+                let im = sc.images.at(i);
+                if im.srgb.is_none() || im.srgb == Some(srgb) {
+                    continue;
+                }
+            }
             let d = std::fs::read(f).map_err(|e| cat!("can't read the picture ", f, w!(": "), &e))?;
             let png = d.starts_with(b"\x89PNG");
-            let color = |m: &Material| m.ti[0] as usize == i.plus(1);
-            let got = if png { decode_png(&d, sc.parts.iter().any(|p| color(&p.1.mat)) || color(&sc.render.ground_mat)) } else { decode_hdr(&d) };
+            let got = if png { decode_png(&d, srgb) } else { decode_hdr(&d) };
             let Some((w, h, px)) = got else {
                 return Err(cat!("can't read the picture ", f, ": not a whole Radiance .hdr or PNG of 8 or 16 bits (tools/totex.py converts others)"));
             };
-            let mut im = Img { w, h, px };
+            let mut im = Img { w, h, px, srgb: if png { Some(srgb) } else { None } };
             if small {
                 shrink(&mut im);
             }
-            sc.images.put(im);
+            if cached { *sc.images.at_mut(i) = im; } else { sc.images.put(im); }
         }
     }
     Ok(())
