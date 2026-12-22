@@ -105,7 +105,7 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
 }
 
 inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT, uint source) {
-    if (sc.cfg->origin.w != 0.0f && floor_distance(*sc.cfg, o, d, maxT) < maxT) return 0.0f;
+    if (sc.cfg->world.indirect.w != 0.0f && floor_distance(*sc.cfg, o, d, maxT) < maxT) return 0.0f;
     float lo = 1e-7f;
     if (sc.cfg->counts.w == 0u || maxT <= lo) return 1.0f;
     intersector<triangle_data> isect;

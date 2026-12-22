@@ -470,6 +470,50 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
             'light("point",at=(1048576.19,-0.8,0),power=4,radius=0)',
         )
 
+        # Keep the ground pattern aligned even when the camera and mesh are far apart.
+        for name, material, camera in [
+            ("checker", 'shader="checker",scale=32.300001', ""),
+            ("brick", 'shader="brick",scale=7.300001', ""),
+            ("wood", 'shader="wood",scale=7.300001,plank=0.2,wear=1,rough_var=1', ",ortho=true"),
+            ("photo", f'texture="{hdr}",tscale=0.23', ",aperture=0.1,focus=0.6"),
+        ]:
+            direct(f"ground_{name}", f'(1048576,-0.1,1048577),(1048576,0,1048576),fov=20{camera}',
+                'marker = box(1,1,1,at=(4,4,1048576.5))',
+                f'ground({material},color=(1,0,0),color2=(0,1,0))',
+                'sun((0,0,-1),angle=0,strength=3)',
+                ground=True,
+            )
+
+        # A near-horizontal ray loses its subpixel offset when added to the centre ray.
+        direct("grazing_checker", '(1048576,-0.1,1000),(0,0,0),fov=0.00001',
+            'marker = box(1,1,1,at=(4,4,0.5))',
+            'ground(shader="checker",scale=1.3,color=(1,0,0),color2=(0,1,0))',
+            'sun((0,0,-1),angle=0,strength=3)',
+            ground=True,
+        )
+
+        direct("horizon", '(0,-3,1.3),(0,0,1),fov=40',
+            'marker = box(1,1,1,at=(4,4,0.5))',
+            'ground(shader="checker",scale=20,color=(1,0,0),color2=(0,1,0))',
+            'sun((0,0,-1),angle=0,strength=3)',
+            ground=True, size="48x32",
+        )
+
+        for name, size, camera in [
+            ("distant_ripple", "20x14", "(1048576,-0.1,1),(1048576,0,0),fov=20"),
+            ("oblique_ripple", "21x15", "(1048576.6,-1048575.2,2),(1048576,-1048576,0),fov=20"),
+            ("wide_lens_ripple", "21x15", "(1048576,-1048576.1,1),(1048576,-1048576,0),fov=20,aperture=0.16,focus=0.5"),
+            ("oblique_lens_ripple", "23x17", "(1048576.25,-1048576.6,1),(1048576,-1048576,0),fov=31,aperture=1,focus=0.5"),
+            # Nearly vertical, where Bob falls back to the world X axis for camera right.
+            ("lens_ripple", "21x15", "(1048576.0000009,-1048576,1),(1048576,-1048576,0),fov=65,aperture=0.1,focus=1"),
+        ]:
+            direct(name, camera,
+                'marker = box(1,1,1,at=(4,4,0.5))',
+                'ground(shader="ripple",scale=7.300001,color=(1,0.2,0),bump=1)',
+                'sun((1,0.2,-0.25),angle=0,strength=3)',
+                ground=True, size=size,
+            )
+
         # Straddle Bob's ground tolerance at distance 100 despite a tall off-camera part.
         for microns in (8, 12):
             direct(f"slab_{microns}", '(0,0,100),(0,0,0),fov=1',
