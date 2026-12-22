@@ -7,6 +7,7 @@
 #define noinline always_inline
 #endif
 
+#define BOB_GPU
 #define BOB_ENTER_FIRST  // include/metal_raytracing has it, Metal has not
 
 namespace {  // so that nothing is kept but the entries below
@@ -31,7 +32,7 @@ FN bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s, thr
 #include "../metal/shaders/Lights.metal"
 #include "../metal/shaders/Intersect.metal"
 #include "../metal/shaders/Trace.metal"
-#include "../metal/shaders/Denoise.metal"
+#include "output.h"
 #include "../metal/shaders/Finish.metal"
 #ifdef BOB_AIR
 #include "fall.h"
@@ -72,15 +73,14 @@ struct Job {
     primitive_acceleration_structure geometry;
     Output *outputs;
     float4 *a, *b, *c, *d;  // images, in the order of the kernel's own arguments
-    void *out;              // hit counts while tracing, then the picture
     uint2 size;             // of this launch in pixels
+    uint2 knobs;
     float4 settings;
     uint4 batch;            // first sample, samples, left, top: of the flakes how many, samples, 0, top
-    uint2 knobs;
     const void *air;        // the weather, and the depths of the samples
     float *depth;
 };
-static_assert(sizeof(Job) == 1360 && sizeof(Config) == 1136 && sizeof(RawMat) == 304 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 1344 && sizeof(Config) == 1136 && sizeof(RawMat) == 304 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.
@@ -121,7 +121,7 @@ static_assert(sizeof(Job) == 1360 && sizeof(Config) == 1136 && sizeof(RawMat) ==
 #define WEATHER
 #endif
 ENTRY(bob_trace) EACH_PIXEL(trace_pixels(j.cfg, j.vertices, j.attrs, j.edges, j.materials, j.lights, j.emitters,
-                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, (uint *)j.out, WEATHER p))
+                                               j.info, j.pixels, j.geometry, j.outputs, j.batch, WEATHER p))
 #ifdef BOB_AIR
 // a: the flakes, b: of every 8 by 8 pixels the first of c, the numbers of those flakes that lie there.
 FN void light_flakes(const Job &j, uint i) {
@@ -148,8 +148,8 @@ ENTRY(bob_paint) EACH_ROW(denoise_paint(j.cfg, j.outputs, j.a, j.b, j.knobs.x, p
 ENTRY(bob_filter) EACH_ROW(denoise_atrous(j.cfg, j.outputs, j.a, j.b, j.c, j.knobs.x, j.knobs.y, p))
 ENTRY(bob_resolve) EACH_ROW(resolve_color(j.cfg, j.settings, j.outputs, j.a, p))
 ENTRY(bob_bloom_start) EACH_ROW(bloom_start(j.cfg, j.settings, j.a, j.b, p))
-ENTRY(bob_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.c, j.knobs.x, p))
-ENTRY(bob_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (uchar4 *)j.out, p))
+ENTRY(bob_bloom_pass) EACH_ROW(bloom_pass(j.cfg, j.settings, j.a, j.b, j.knobs.x, p))
+ENTRY(bob_finish) EACH_ROW(finish_image(j.cfg, j.settings, j.a, (packed_uchar3 *)j.outputs, p))
 
 #if defined(__CUDA__) || defined(__HIP__)
 #pragma clang force_cuda_host_device end

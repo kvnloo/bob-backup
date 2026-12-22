@@ -1,16 +1,4 @@
 // Final image stages from Bob's render.rt. settings is (exp2(EV), tone, bloom, lens).
-// The denoiser already resolves its input, so this pass runs only without denoising.
-kernel void resolve_color(constant Config &cfg [[buffer(0)]],
-                          constant float4 &settings [[buffer(1)]],
-                          device const Output *pixels [[buffer(2)]],
-                          device float4 *color [[buffer(3)]],
-                          uint2 p [[thread_position_in_grid]]) {
-    if (any(p >= cfg.frame.xy)) return;
-    uint i = p.y * cfg.frame.x + p.x;
-    float hits = pixels[i].normal.w;
-    color[i] = float4(pixels[i].color.xyz / max(hits, 1.0f), hits);
-}
-
 // Subtract the light that will be redistributed by the three blur levels.
 kernel void bloom_start(constant Config &cfg [[buffer(0)]],
                         constant float4 &settings [[buffer(1)]],
@@ -30,15 +18,18 @@ kernel void bloom_start(constant Config &cfg [[buffer(0)]],
 // the previous one; near a frame edge the remaining taps are renormalized.
 kernel void bloom_pass(constant Config &cfg [[buffer(0)]],
                        constant float4 &settings [[buffer(1)]],
-                       device const float4 *source [[buffer(2)]],
-                       device float4 *dest [[buffer(3)]],
-                       device float4 *color [[buffer(4)]],
-                       constant uint &pass [[buffer(5)]],
+                       device float4 *color [[buffer(2)]],
+                       device float4 *scratch [[buffer(3)]],
+                       constant uint &pass [[buffer(4)]],
                        uint2 p [[thread_position_in_grid]]) {
     if (any(p >= cfg.frame.xy)) return;
     uint level = pass / 4u;
     uint radius = max(cfg.frame.y / 360u, 1u) << (level * 2u);
     bool vertical = (pass & 1u) != 0;
+    // Alternate between the two scratch planes without rebinding buffers.
+    uint plane = cfg.frame.x * cfg.frame.y;
+    device const float4 *source = scratch + (vertical ? plane : 0u);
+    device float4 *dest = scratch + (vertical ? 0u : plane);
     uint pos = vertical ? p.y : p.x;
     uint length = vertical ? cfg.frame.y : cfg.frame.x;
     uint stride = vertical ? cfg.frame.x : 1u;
@@ -49,7 +40,7 @@ kernel void bloom_pass(constant Config &cfg [[buffer(0)]],
     float3 sum = 0.0f;
     for (uint k = 0; k < count; ++k, j += stride) sum += source[j].xyz;
     float3 blurred = sum / float(count);
-    dest[i] = float4(blurred, 0.0f);
+    if (pass != 11u) dest[i] = float4(blurred, 0.0f);
     if ((pass & 3u) == 3u) {
         float weight = level == 0 ? 0.55f : (level == 1 ? 0.30f : 0.15f);
         color[i] += float4(blurred * (weight * saturate(settings.z)), 0.0f);
@@ -111,7 +102,7 @@ inline float3 finish_tone(float3 c, uint tone) {
 kernel void finish_image(constant Config &cfg [[buffer(0)]],
                          constant float4 &settings [[buffer(1)]],
                          device const float4 *color [[buffer(2)]],
-                         device uchar4 *out [[buffer(3)]],
+                         device packed_uchar3 *out [[buffer(3)]],
                          uint2 p [[thread_position_in_grid]]) {
     if (any(p >= cfg.frame.xy)) return;
     uint i = p.y * cfg.frame.x + p.x;
@@ -119,7 +110,9 @@ kernel void finish_image(constant Config &cfg [[buffer(0)]],
     float3 t = finish_tone(c * settings.x, uint(settings.y));
     float3 srgb = select(1.055f * pow(t, float3(1.0f/2.4f)) - 0.055f,
                          12.92f * t, t <= 0.0031308f);
-    // Round coverage once. At up to 65536 spp the numerator fits in a uint.
-    uint alpha = cfg.options.w != 0u ? (uint(color[i].w) * 255u + cfg.frame.z / 2u) / cfg.frame.z : 255u;
-    out[i] = uchar4(uchar3(saturate(srgb) * 255.0f + 0.5f), uchar(alpha));
+    out[i] = packed_uchar3(saturate(srgb) * 255.0f + 0.5f);
+    if (cfg.options.w != 0u) {
+        uint alpha = (uint(color[i].w) * 255u + cfg.frame.z / 2u) / cfg.frame.z;
+        ((device uchar *)out)[3u * cfg.frame.x * cfg.frame.y + i] = uchar(alpha);
+    }
 }

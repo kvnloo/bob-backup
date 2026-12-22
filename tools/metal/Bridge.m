@@ -31,11 +31,11 @@ int bob_device(char *name, size_t capacity) {
     }
 }
 
-enum { Trace, Prepare, Paint, Filter, Resolve, BloomStart, BloomPass, Finish, PipelineCount };
+enum { Trace, Prepare, Filter, BloomStart, BloomPass, Finish, PipelineCount };
 
 @interface BobPipelines : NSObject {
 @public
-    NSString *source;
+    const char *source; // Static shader string embedded in the binary.
     id<MTLCommandQueue> queue;
     id<MTLComputePipelineState> kernels[PipelineCount];
     id<MTLBuffer> empty;
@@ -49,17 +49,17 @@ enum { Trace, Prepare, Paint, Filter, Resolve, BloomStart, BloomPass, Finish, Pi
 // Keep the device, command queue and pipeline states alive across frames.
 static BobPipelines *pipelines(const char *shader, Error err) {
     static BobPipelines *cached;
-    NSString *text = [NSString stringWithUTF8String:shader];
-    if (!text) {
-        fail(err, @"Invalid UTF-8 in Metal source");
-        return nil;
-    }
     @synchronized (BobPipelines.class) {
-        if (cached && [cached->source isEqualToString:text]) return cached;
+        if (cached && cached->source == shader) return cached;
+        NSString *text = [NSString stringWithUTF8String:shader];
+        if (!text) {
+            fail(err, @"Invalid UTF-8 in Metal source");
+            return nil;
+        }
         id<MTLDevice> device = selectDevice(err);
         if (!device) return nil;
         BobPipelines *p = [BobPipelines new];
-        p->source = text;
+        p->source = shader;
         p->queue = [device newCommandQueue];
         if (!p->queue) {
             fail(err, @"Cannot create the Metal command queue");
@@ -82,8 +82,8 @@ static BobPipelines *pipelines(const char *shader, Error err) {
             fail(err, [NSString stringWithFormat:@"Metal compile error: %@", e.localizedDescription]);
             return nil;
         }
-        NSString *names[] = { @"trace_pixels", @"denoise_prepare", @"denoise_paint", @"denoise_atrous",
-                             @"resolve_color", @"bloom_start", @"bloom_pass", @"finish_image" };
+        NSString *names[] = { @"trace_pixels", @"denoise_prepare", @"denoise_atrous",
+                             @"bloom_start", @"bloom_pass", @"finish_image" };
         for (int i = 0; i < PipelineCount; ++i) {
             id<MTLFunction> fn = [lib newFunctionWithName:names[i]];
             if (fn) p->kernels[i] = [device newComputePipelineStateWithFunction:fn error:&e];
@@ -149,8 +149,7 @@ typedef struct {
     id<MTLBuffer> input[9];
     id<MTLAccelerationStructure> scene;
     id<MTLBuffer> pixels;
-    id<MTLBuffer> out; // Between trace batches the RGBA buffer holds one hit count per pixel.
-    uint32_t width, height, samples, bounces;
+    uint32_t width, height, samples, bounces, guideOffset, clear;
     id<MTLCommandBuffer> pending[Window];
     size_t submitted;
     double traceStart;
@@ -178,12 +177,12 @@ static int trace(BobPipelines *p, Frame *f, Error err) {
                     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
                     if (!enc) return fail(err, @"Cannot create the Metal tracing encoder");
                     [enc setComputePipelineState:p->kernels[Trace]];
-                    for (int i = 0; i < 9; ++i) [enc setBuffer:f->input[i] offset:0 atIndex:i];
+                    static const NSUInteger offsets[9] = {};
+                    [enc setBuffers:f->input offsets:offsets withRange:NSMakeRange(0, 9)];
                     [enc setAccelerationStructure:f->scene atBufferIndex:9];
                     [enc setBuffer:f->pixels offset:0 atIndex:10];
-                    uint32_t job[] = { s, MIN(batch, f->samples - s), x, y };
+                    uint32_t job[] = { s, MIN(batch, f->samples - s), x, y, f->guideOffset };
                     [enc setBytes:job length:sizeof(job) atIndex:11];
-                    [enc setBuffer:f->out offset:0 atIndex:12];
                     MTLSize grid = MTLSizeMake(MIN(tileW, f->width - x), MIN(tileH, f->height - y), 1);
                     [enc dispatchThreads:grid threadsPerThreadgroup:group];
                     [enc endEncoding];
@@ -197,21 +196,22 @@ static int trace(BobPipelines *p, Frame *f, Error err) {
     return 0;
 }
 
-static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL denoise,
-                  uint8_t *rgba, Timings *timings, Error err) {
+static int finish(BobPipelines *p, const Frame *f, const float *settings,
+                  uint8_t *rgb, uint8_t *alpha, Timings *timings, Error err) {
     NSUInteger count = (NSUInteger)f->width * f->height;
     id<MTLDevice> device = p->queue.device;
-    BOOL bloom = settings[2] > 0;
-    id<MTLBuffer> a = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> b = nil, c = nil;
-    if (denoise || bloom) b = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-    if (bloom) c = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-    id<MTLBuffer> paint = nil, guides = nil;
+    BOOL denoise = f->guideOffset != 0, bloom = settings[2] > 0;
+    NSUInteger plane = count * 16;
+    id<MTLBuffer> a = f->pixels, b = f->pixels;
     if (denoise) {
-        paint = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
-        guides = [device newBufferWithLength:count * 16 options:MTLResourceStorageModePrivate];
+        // Filtered light (float4), noise allowance (float) and optional coverage (float).
+        a = [device newBufferWithLength:count * (f->clear ? 24 : 20) options:MTLResourceStorageModePrivate];
+    } else if (bloom) {
+        b = [device newBufferWithLength:2 * plane options:MTLResourceStorageModePrivate];
     }
-    if (!a || ((denoise || bloom) && !b) || (bloom && !c) || (denoise && (!paint || !guides)))
+    NSUInteger bytes = count * (f->clear ? 4 : 3);
+    id<MTLBuffer> out = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!out || !a || !b)
         return fail(err, @"Cannot allocate the Metal image buffers");
 
     // A serial encoder orders all ping-pong reads and writes.
@@ -222,64 +222,31 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     MTLSize grid = MTLSizeMake(f->width, f->height, 1);
     MTLSize group = MTLSizeMake(8, 8, 1);
     [enc setBuffer:f->input[0] offset:0 atIndex:0];
+    [enc setBuffer:a offset:0 atIndex:2];
     if (denoise) {
         [enc setComputePipelineState:p->kernels[Prepare]];
         [enc setBuffer:f->pixels offset:0 atIndex:1];
-        [enc setBuffer:a offset:0 atIndex:2];
-        [enc setBuffer:paint offset:0 atIndex:3];
-        [enc setBuffer:guides offset:0 atIndex:4];
+        [enc setBuffer:a offset:plane atIndex:3];
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
-        // Two passes over the albedo, the light divided by it, four over the light, and back.
-        for (int pass = 0; pass < 6; ++pass) {
-            uint32_t step = pass < 2 ? 1u << pass : 1u << (pass - 2), restore = 0;
-            id<MTLBuffer> image = pass < 2 ? paint : a;
-            if (pass == 2) {
-                [enc setComputePipelineState:p->kernels[Paint]];
-                [enc setBuffer:a offset:0 atIndex:2];
-                [enc setBuffer:paint offset:0 atIndex:3];
-                [enc setBytes:&restore length:sizeof(restore) atIndex:5];
-                [enc dispatchThreads:grid threadsPerThreadgroup:group];
-            }
-            [enc setComputePipelineState:p->kernels[Filter]];
-            [enc setBuffer:(pass & 1) ? b : image offset:0 atIndex:2];
-            [enc setBuffer:(pass & 1) ? image : b offset:0 atIndex:3];
-            [enc setBytes:&step length:sizeof(step) atIndex:5];
-            // The second and last passes over the light allow for more noise.
-            uint32_t more = pass == 3 || pass == 5;
-            [enc setBytes:&more length:sizeof(more) atIndex:6];
+        [enc setComputePipelineState:p->kernels[Filter]];
+        for (uint32_t pass = 0; pass < 6; ++pass) {
+            [enc setBytes:&pass length:sizeof(pass) atIndex:4];
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
         }
-        uint32_t restore = 1;
-        [enc setComputePipelineState:p->kernels[Paint]];
-        [enc setBuffer:a offset:0 atIndex:2];
-        [enc setBuffer:paint offset:0 atIndex:3];
-        [enc setBytes:&restore length:sizeof(restore) atIndex:5];
-        [enc dispatchThreads:grid threadsPerThreadgroup:group];
-    } else {
-        [enc setComputePipelineState:p->kernels[Resolve]];
-        [enc setBytes:settings length:16 atIndex:1];
-        [enc setBuffer:f->pixels offset:0 atIndex:2];
-        [enc setBuffer:a offset:0 atIndex:3];
-        [enc dispatchThreads:grid threadsPerThreadgroup:group];
     }
     [enc setBytes:settings length:16 atIndex:1];
     if (bloom) {
         [enc setComputePipelineState:p->kernels[BloomStart]];
-        [enc setBuffer:a offset:0 atIndex:2];
         [enc setBuffer:b offset:0 atIndex:3];
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
         [enc setComputePipelineState:p->kernels[BloomPass]];
-        [enc setBuffer:a offset:0 atIndex:4];
         for (uint32_t pass = 0; pass < 12; ++pass) {
-            [enc setBuffer:(pass & 1) ? c : b offset:0 atIndex:2];
-            [enc setBuffer:(pass & 1) ? b : c offset:0 atIndex:3];
-            [enc setBytes:&pass length:sizeof(pass) atIndex:5];
+            [enc setBytes:&pass length:sizeof(pass) atIndex:4];
             [enc dispatchThreads:grid threadsPerThreadgroup:group];
         }
     }
     [enc setComputePipelineState:p->kernels[Finish]];
-    [enc setBuffer:a offset:0 atIndex:2];
-    [enc setBuffer:f->out offset:0 atIndex:3];
+    [enc setBuffer:out offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc endEncoding];
     // Post-processing shares the ordered queue with tracing, so the last sample batches
@@ -294,28 +261,30 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings, BOOL d
     }
     if (complete(cmd, err)) return 1;
     timings->finish_ms = (cmd.GPUEndTime - cmd.GPUStartTime) * 1000;
-    memcpy(rgba, f->out.contents, count * 4);
+    const uint8_t *pixels = out.contents;
+    memcpy(rgb, pixels, 3 * count);
+    if (f->clear) memcpy(alpha, pixels + 3 * count, count);
     return 0;
 }
 
 int bob_render(const char *shader_source, const Blob *buffers, const float *settings,
-               uint32_t denoise, uint8_t *rgba, Timings *timings, char *error, size_t error_cap) {
+               uint32_t denoise, uint8_t *rgb, uint8_t *alpha, Timings *timings, char *error, size_t error_cap) {
     @autoreleasepool {
         Error err = {error, error_cap};
         if (error && error_cap) error[0] = 0;
-        if (!shader_source || !buffers || !settings || !rgba || !timings)
+        if (!shader_source || !buffers || !settings || !rgb || !timings)
             return fail(err, @"Invalid Metal bridge arguments");
         memset(timings, 0, sizeof(*timings));
         if (!buffers[0].bytes || buffers[0].length < 71 * 16)
             return fail(err, @"Missing Metal scene configuration");
         // Config.frame and Config.counts follow five float4s in Shared.metal.
-        uint32_t layout[8];
+        uint32_t layout[12];
         memcpy(layout, (const uint8_t *)buffers[0].bytes + 5 * 16, sizeof(layout));
-        Frame f = { .width = layout[0], .height = layout[1], .samples = layout[2], .bounces = layout[3] };
+        Frame f = { .width = layout[0], .height = layout[1], .samples = layout[2], .bounces = layout[3], .clear = layout[11] };
         NSUInteger triangles = layout[7], count = (NSUInteger)f.width * f.height;
         if (!count || count > (1u << 25) || !f.samples || f.samples > (1u << 16))
             return fail(err, @"Invalid Metal resolution or sample count");
-        if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 64 ||
+        if (buffers[1].length != triangles * 48 || buffers[2].length < triangles * 64 ||
             buffers[5].length < (NSUInteger)layout[5] * 112 || buffers[6].length < (NSUInteger)layout[6] * 16)
             return fail(err, @"Incomplete Metal triangle, light or emitter data");
         if (buffers[3].length % 16 || buffers[4].length % (19 * 16) || buffers[7].length % 32 || buffers[8].length % 16)
@@ -334,8 +303,9 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 // Camera, materials and lights do not enter the build. Equal sizes are not
                 // enough: compare the bytes to catch moved or reordered vertices.
                 @synchronized (p) {
-                    if (p->geometry && p->vertices.length == blob.length && blob.length > 0 && blob.length == triangles * 48 &&
-                        memcmp(p->vertices.contents, blob.bytes, blob.length) == 0) {
+                    BOOL same = triangles == 0 ? p->vertices == p->empty :
+                        p->vertices.length == blob.length && !memcmp(p->vertices.contents, blob.bytes, blob.length);
+                    if (p->geometry && same) {
                         f.input[i] = p->vertices;
                         f.scene = p->geometry;
                     } else {
@@ -357,22 +327,21 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
                 if (!f.scene) return 1;
             }
         }
-        if (count * 64 > device.maxBufferLength)
+        f.guideOffset = denoise ? (uint32_t)count : 0;
+        NSUInteger bytes = count * (denoise ? 64 : 16);
+        if (bytes > device.maxBufferLength)
             return fail(err, @"Requested image exceeds the Metal device buffer limit");
-        f.pixels = [device newBufferWithLength:count * 64 options:MTLResourceStorageModePrivate];
-        f.out = [device newBufferWithLength:count * 4 options:MTLResourceStorageModeShared];
-        if (!f.pixels || !f.out) return fail(err, @"Cannot allocate the Metal path accumulation buffers");
+        f.pixels = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        if (!f.pixels) return fail(err, @"Cannot allocate the Metal path accumulation buffer");
         if (build) {
             if (complete(build, err)) return 1;
             timings->build_ms = (build.GPUEndTime - build.GPUStartTime) * 1000;
-            if (triangles && buffers[1].length == triangles * 48) {
-                @synchronized (p) {
-                    p->vertices = f.input[1];
-                    p->geometry = f.scene;
-                }
+            @synchronized (p) {
+                p->vertices = f.input[1];
+                p->geometry = f.scene;
             }
         }
         if (trace(p, &f, err)) return 1;
-        return finish(p, &f, settings, denoise != 0, rgba, timings, err);
+        return finish(p, &f, settings, rgb, alpha, timings, err);
     }
 }

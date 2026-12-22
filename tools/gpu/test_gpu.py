@@ -62,20 +62,24 @@ class Gpu(unittest.TestCase):
                    'world(color=(0,0,0))\nrender(ground=false,denoise=false,bloom=0,bounces=0)\n', 40)
 
     def test_precision_loss_during_motion_blur_replays_only_that_frame(self):
+        # The second mesh fits only after the abandoned shutter sum is released.
         script = """x = 67108864
 p = box(1, at=(x,x,0)) | mat(emissive=(t*4,0.2,0), emission=1)
-q = box(1, at=(0,0,0) if t > 0.05 and t < 0.1 else (x+5,x,0))
+n = 42 if t > 0.1 else 6
+q = sphere(1, segs=n, rings=n, at=(0,0,0) if t > 0.05 and t < 0.1 else (x+5,x,0))
 camera((x,x-4,2),(x,x,0),fov=32)
 world(color=(0,0,0))
-render(shutter=1,fps=10,ground=false,denoise=false,bloom=0,bounces=0)
+render(size=(86,86) if t < 0.1 else (16,12),shutter=1,fps=10,ground=false,denoise=false,bloom=0,bounces=0)
 """
         with TemporaryDirectory() as d:
             for mode in ("cpu", "gpu"):
-                r = subprocess.run([BOB, "render", "--" + mode, "--frames", "2", "--size", "16x12", "--spp", "4",
-                                    "--out", f"{d}/{mode}.png", "-"], input=script, text=True, capture_output=True)
+                r = subprocess.run([BOB, "render", "--" + mode, "--frames", "2", "--spp", "4",
+                                    "--out", f"{d}/{mode}.png", "-"], input=script, text=True, capture_output=True,
+                                   env={**os.environ, "BOB_STANDIN_MB": "1"})
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn("backend=gpu", r.stdout)
-            self.assertEqual(Path(d, "gpu_0000.png").read_bytes(), Path(d, "cpu_0000.png").read_bytes())
+            self.assertIn("spp=4", r.stdout)
+            self.assertEqual(unpack(Path(d, "gpu_0000.png").read_bytes()), unpack(Path(d, "cpu_0000.png").read_bytes()))
 
     def test_a_part_too_thin_for_single_precision(self):
         # Turned by a hair, a flat plate is thicker than none, but not in the card's numbers.
@@ -83,6 +87,16 @@ render(shutter=1,fps=10,ground=false,denoise=false,bloom=0,bounces=0)
                    'plate = box(1.2,1e-9,0.5) | rot(0,0,0.0001) | move(99.4,100,0.5) | mat("steel")\n'
                    'sheet = box(1,1e-6,1) | rot(0,0,0.0001) | move(100.8,100.6,0.5) | mat("red_plastic")\n'
                    "camera((100,96,1.4), (100,100,0.5), fov=36)\n", 34)
+
+    @unittest.skipUnless("BOB_GPU_LIB" in os.environ, "requires the stand-in's memory limit")
+    def test_image_buffers_fit_without_denoising(self):
+        for size, spp, scene in (("112x112", "1", "p = box(1)"), ("88x88", "4", "p = box(1)"),
+                                 ("112x112", "1", "fog(0.02)"), ("112x112", "1", "p = box(1)\nrender(transparent=true)")):
+            with self.subTest(size=size, scene=scene):
+                r = subprocess.run([BOB, "eval", "-", "-q", "--gpu", "--size", size, "--spp", spp, "--render", os.devnull],
+                                   text=True, capture_output=True, input=f"{scene}\nrender(ground=false, denoise=false, bloom=1, shutter=1)\n",
+                                   env={**os.environ, "BOB_STANDIN_MB": "1"})
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_a_card_without_room_says_so(self):
         if "BOB_GPU_LIB" not in os.environ:

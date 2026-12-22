@@ -54,8 +54,8 @@ pub struct Timings {
 type Ptr = u64;
 
 thread_local! {
-    /// Which moment of a frame with motion blur bob_render gets, and whether it is the last.
-    pub static MOMENT: std::cell::Cell<(u32, bool)> = const { std::cell::Cell::new((0, true)) };
+    /// Which moment of a frame with motion blur bob_render gets.
+    pub static MOMENT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 const CONFIG_WORDS: usize = std::mem::size_of::<super::gpu::Config>() / 4;
@@ -73,15 +73,14 @@ struct Job {
     hair: [Ptr; 3],
     outputs: Ptr,
     images: [Ptr; 4],
-    out: Ptr,
     size: [u32; 2],
+    knobs: [u32; 2],
     settings: [f32; 4],
     batch: [u32; 4],
-    knobs: [u32; 2],
     air: Ptr,
     depth: Ptr,
 }
-const _: () = assert!(std::mem::size_of::<Job>() == 1360);
+const _: () = assert!(std::mem::size_of::<Job>() == 1344);
 
 // ---- Shared libraries.
 #[cfg(unix)]
@@ -745,15 +744,16 @@ fn bytes_of<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
-fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8], timings: &mut Timings) -> Result<(), String> {
+unsafe fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgb: *mut u8, alpha: *mut u8, timings: &mut Timings) -> Result<(), String> {
     if blobs[0].len() != CONFIG_WORDS * 4 {
         return Err("invalid scene configuration".to_owned());
     }
     // Config.frame and Config.counts follow five float4s in Shared.metal.
     let word = |i: usize| u32::from_ne_bytes([blobs[0][80 + i * 4], blobs[0][81 + i * 4], blobs[0][82 + i * 4], blobs[0][83 + i * 4]]);
     let (w, h, samples, bounces, triangles) = (word(0), word(1), word(2), word(3), word(7) as usize);
+    let transparent = word(11) != 0; // Config.options.w
     let count = w as usize * h as usize;
-    if count == 0 || count > 1 << 25 || rgba.len() != count * 4 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
+    if count == 0 || count > 1 << 25 || blobs[1].len() < triangles * 48 || triangles >= 1 << 29 {
         return Err("invalid picture size or incomplete triangles".to_owned());
     }
     let (start, told) = (Instant::now(), told());
@@ -792,7 +792,15 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         *t = c;
     }
 
-    let mut job = Job { config: [0; CONFIG_WORDS], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], out: 0, settings,
+    // Free a shutter sum abandoned by CPU replay before uploading the next scene.
+    let (moment, last) = (MOMENT.get(), !rgb.is_null());
+    let mut sums = Memory { driver: d, held: std::mem::take(&mut gpu.sums) };
+    if moment == 0 {
+        sums.held.drain(..).for_each(|p| unsafe { (d.free)(p); });
+        gpu.summed = count;
+    }
+
+    let mut job = Job { config: [0; CONFIG_WORDS], inputs: [0; 8], nodes: 0, corners: 0, hair: [0; 3], outputs: 0, images: [0; 4], settings,
         batch: [0; 4], size: [0; 2], knobs: [0; 2], air: 0, depth: 0 };
     for (to, from) in job.config.iter_mut().zip(blobs[0].chunks_exact(4)) {
         *to = u32::from_ne_bytes([from[0], from[1], from[2], from[3]]);
@@ -840,15 +848,9 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             memory.put(bytes_of(&looks), "the colours of the fur")?];
     }
     // Motion blur: every moment is a scene of its own, with other random numbers. The sums stay on the card.
-    let (moment, last) = MOMENT.get();
     let seed = u64::from(job.config[29]) << 32 | u64::from(job.config[28]);
     let seed = seed.wrapping_add(u64::from(moment).wrapping_mul(0x5851_F42D_4C95_7F2D));
     (job.config[28], job.config[29]) = (seed as u32, (seed >> 32) as u32);
-    let mut sums = Memory { driver: d, held: std::mem::take(&mut gpu.sums) };
-    if moment == 0 {
-        sums.held.drain(..).for_each(|p| unsafe { (d.free)(p); });
-        gpu.summed = count;
-    }
     if !last && moment == 0 {
         sums.room(count * 64, "the moments of the frame")?;
         if set == AIR {
@@ -859,7 +861,6 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         return Err("the first moments of this frame are lost".to_owned());
     }
     job.outputs = memory.room(count * 64, "the samples")?;
-    job.out = memory.room(count * 4, "the picture")?;
     // What falls: the flakes, for every 8 by 8 pixels which of them lie there, and their sum.
     let mut falls = [0; 4];
     let flakes = blobs[11].len() / 64;
@@ -886,7 +887,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         // The first pixel row of those that trace is in the job already, the others start at the top.
         let most = if kernel == TRACE { high } else { ((1 << 15) / x).max(1) };
         for first in (0..high).step_by(most as usize) {
-            let t = Instant::now();
+            let start = told.then(Instant::now);
             if kernel != TRACE {
                 job.batch[3] = first * 8;
             }
@@ -896,9 +897,11 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
             if wait || told || busy < 0.4 {
                 d.ok(unsafe { (d.wait)() }, KERNELS[kernel])?;
             }
-            let (n, all, most) = spent[kernel].get();
-            let t = t.elapsed().as_secs_f64() * 1e3;
-            spent[kernel].set((n + 1, all + t, most.max(t)));
+            if let Some(start) = start {
+                let (n, all, most) = spent[kernel].get();
+                let t = start.elapsed().as_secs_f64() * 1e3;
+                spent[kernel].set((n + 1, all + t, most.max(t)));
+            }
         }
         Ok::<(), String>(())
     };
@@ -968,11 +971,14 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let denoise = denoise && total < 4096;
 
     let start = Instant::now();
-    let mut image = |what| memory.room(count * 16, what);
-    let bloom = settings[2] > 0.0;
-    let a = image("the picture")?;
-    let b = if denoise || bloom { image("the picture")? } else { 0 };
-    let c = if bloom { image("the bloom")? } else { 0 };
+    let stride = count * 16;
+    // The last moment has resolved the sums into job.outputs, freeing four planes.
+    let a = match sums.held.first() {
+        Some(&p) => p,
+        None => memory.room(if denoise { 4 * stride } else { stride }, "the picture")?,
+    };
+    // Bloom reuses filter scratch or, after resolve, the sample buffer.
+    let b = if denoise { a + stride as Ptr } else { job.outputs };
     job.size = [w, h];
     let mut step = |kernel: usize, images: [Ptr; 4], knobs: [u32; 2]| {
         (job.images, job.knobs) = (images, knobs);
@@ -983,7 +989,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         Ok::<(), String>(())
     };
     if denoise {
-        let (paint, guides) = (image("the denoiser")?, image("the denoiser")?);
+        let (paint, guides) = (b + stride as Ptr, b + 2 * stride as Ptr);
         step(PREPARE, [a, paint, guides, 0], [0; 2])?;
         // Two passes over the albedo, the light divided by it, four over the light, and back.
         for pass in 0..6u32 {
@@ -1002,15 +1008,17 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     if flakes > 0 {
         step(FALL, [a, 0, 0, falls[3]], [moment + 1, 0])?;
     }
-    if bloom {
+    if settings[2] > 0.0 {
         step(BLOOM_START, [a, b, 0, 0], [0; 2])?;
         for pass in 0..12u32 {
-            let (from, to) = if pass & 1 == 1 { (c, b) } else { (b, c) };
-            step(BLOOM_PASS, [from, to, a, 0], [pass, 0])?;
+            step(BLOOM_PASS, [a, b, 0, 0], [pass, 0])?;
         }
     }
     step(FINISH, [a, 0, 0, 0], [0; 2])?;
-    d.ok(unsafe { (d.download)(rgba.as_mut_ptr().cast(), job.out, rgba.len()) }, "the picture did not come back")?;
+    d.ok((d.download)(rgb.cast(), job.outputs, count * 3), "the picture did not come back")?;
+    if transparent {
+        d.ok((d.download)(alpha.cast(), job.outputs + (count * 3) as Ptr, count), "the alpha plane did not come back")?;
+    }
     timings.finish_ms = start.elapsed().as_secs_f64() * 1e3;
     if told {
         for (name, (n, all, most)) in KERNELS.iter().zip(spent.map(|x| x.get())).filter(|x| x.1.0 > 0) {
@@ -1021,10 +1029,11 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
 }
 
 /// # Safety
-/// The pointers are those of ../metal/gpu.rs: twelve buffers, four settings, a picture of the size in
-/// the first buffer, and `error` with room for `error_cap` bytes.
+/// The pointers are those of ../metal/gpu.rs: twelve buffers, four settings, and `error` with
+/// room for `error_cap` bytes. A null RGB pointer keeps the sums on the card until the last
+/// moment, which supplies packed RGB and optional alpha planes.
 #[no_mangle]
-pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, settings: *const f32, denoise: u32, rgba: *mut u8,
+pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, settings: *const f32, denoise: u32, rgb: *mut u8, alpha: *mut u8,
     timings: *mut Timings, error: *mut u8, error_cap: usize) -> i32 {
     let mut blobs: [&[u8]; 12] = [&[]; 12];
     for (i, b) in blobs.iter_mut().enumerate() {
@@ -1034,9 +1043,7 @@ pub unsafe extern "C" fn bob_render(_: *const c_char, buffers: *const Blob, sett
         }
     }
     let settings = [*settings, *settings.add(1), *settings.add(2), *settings.add(3)];
-    let size = |i: usize| u32::from_ne_bytes([blobs[0][i], blobs[0][i + 1], blobs[0][i + 2], blobs[0][i + 3]]) as usize;
-    let picture = std::slice::from_raw_parts_mut(rgba, size(80) * size(84) * 4);
-    match frame(&blobs, settings, denoise != 0, picture, &mut *timings) {
+    match frame(&blobs, settings, denoise != 0, rgb, alpha, &mut *timings) {
         Ok(()) => 0,
         Err(e) => {
             let n = e.len().min(error_cap.saturating_sub(1));

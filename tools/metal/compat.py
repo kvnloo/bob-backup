@@ -208,7 +208,7 @@ fn bob_usage()""" % usage)
         binding("exp", lambda head, value: head + value + """;
     if metal {
     %s
-        return gpu::render(&ctx, &cam, &metal_bounds, rs, [w, h, spp], exp, bl, nlights);
+        return gpu::render(&ctx, &cam, &metal_bounds, rs, [w, h, spp], exp, bl, nlights, (moment, last));
     }""" % binding("bl"))
         hook("Image { w, h, rgb, a, stats }", '    Ok(Image { w, h, rgb, a, stats: cat!(stats, " backend=cpu") })')
         source = before + source + after + "\nmod gpu;\npub use gpu::{device, program};\n"

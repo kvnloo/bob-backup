@@ -171,7 +171,7 @@ def prepare(work, windows):
 
     # The packing of the scene is Metal's, with another name in its messages and no shader source.
     s = (METAL / "gpu.rs").read_text(encoding="utf-8")
-    s, n = re.subn(r"const SOURCE: &str = concat!\(.*?\n\);", 'const SOURCE: &str = "\\\\0";', s, flags=re.S)
+    s, n = re.subn(r"static SOURCE: &str = concat!\(.*?\n\);", 'static SOURCE: &str = "\\\\0";', s, flags=re.S)
     if n != 1:
         raise ValueError("gpu.rs: no SOURCE")
     s = re.sub(r'"(?:[^"\\\n]|\\.)*"', lambda m: m[0].replace("Metal bridge", "GPU bridge").replace("Metal", "The GPU")

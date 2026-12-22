@@ -21,7 +21,7 @@ extern "C" {
 /// `Job` in kernels.cpp.
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
-struct Job([u8; 1360]);
+struct Job([u8; 1344]);
 
 const KERNELS: [&str; 12] = ["trace", "prepare", "paint", "filter", "resolve", "bloom_start", "bloom_pass", "finish", "moment", "flakes", "strew", "fall"];
 
