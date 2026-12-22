@@ -1944,7 +1944,6 @@ fn nums(v: Option<&Value>, dflt: Real) -> Option<Vec<Real>> {
 
 /// A list of placements: either one (x, y, z) or a list of them.
 #[inline(never)]
-#[inline(never)]
 fn placements(v: &Value) -> Option<Vec<V3>> {
     if let Some(p) = to_v3(v) {
         if let Value::List(xs) = v {
