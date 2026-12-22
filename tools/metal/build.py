@@ -23,10 +23,6 @@ def prepare(work):
     for name, path in modules.items():
         code = convert(name, path.read_text(encoding="utf-8"))
         (work / f"{name}.rs").write_text(code, encoding="utf-8")
-    # Keep the integration points visible together. Fail on context drift.
-    for patch in ("dispatch.patch", "frames.patch", "view.patch"):
-        subprocess.run(["patch", "-p0", "-f", "-F0", "-s", "-i", HERE / patch],
-                       cwd=work, check=True)
     (work / "cli").symlink_to(HERE, target_is_directory=True)
     (work / "render").symlink_to(HERE, target_is_directory=True)
 
@@ -34,7 +30,7 @@ def prepare(work):
 def main():
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         sys.exit("Run this build on an Apple Silicon Mac with a native arm64 Python.")
-    for tool in ("rustc", "xcrun", "patch"):
+    for tool in ("rustc", "xcrun"):
         if not shutil.which(tool):
             sys.exit(f"Missing {tool}. See tools/metal/README.md for prerequisites.")
     OUT.parent.mkdir(exist_ok=True)

@@ -23,10 +23,10 @@ MCP_URL="${BOB_MCP_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/
 LIVE_URL="${BOB_LIVE_URL:-https://raw.githubusercontent.com/bndrwe/bob/main/tools/live}"
 SRC_URL="${BOB_SRC_URL:-https://github.com/bndrwe/bob/archive/refs/heads/main.tar.gz}"
 NATIVE="${BOB_NATIVE:-auto}"
-# The native build's prerequisites: an arm64 Rust toolchain, Xcode's clang, patch, arm64 Python.
+# The native build's prerequisites: an arm64 Rust toolchain, Xcode's clang, arm64 Python.
 can_native() {
     command -v rustc >/dev/null 2>&1 && rustc -vV 2>/dev/null | grep -q '^host: aarch64-apple-darwin$' &&
-        xcrun --find clang >/dev/null 2>&1 && command -v patch >/dev/null 2>&1 &&
+        xcrun --find clang >/dev/null 2>&1 &&
         [ "$(python3 -c 'import platform; print(platform.machine())' 2>/dev/null)" = arm64 ]
 }
 # Compiles Bob's current source with tools/metal/build.py. Nothing but the binary is kept,
