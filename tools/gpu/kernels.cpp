@@ -79,7 +79,7 @@ struct Job {
     const void *air;        // the weather, and the depths of the samples
     float *depth;
 };
-static_assert(sizeof(Job) == 528 && sizeof(Config) == 304 && sizeof(RawMat) == 272 && sizeof(Light) == 112
+static_assert(sizeof(Job) == 528 && sizeof(Config) == 304 && sizeof(RawMat) == 304 && sizeof(Light) == 112
               && sizeof(Output) == 64 && sizeof(TreeNode) == 64);
 
 // Work goes out in groups of 8 by 8 pixels.

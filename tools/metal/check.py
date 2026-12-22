@@ -146,6 +146,7 @@ FIELD_SOURCES = [
 ]
 # Fields Metal needs no copy of, with the reason.
 FIELD_EXEMPT = {
+    "Material.depth": "medium(m) computes absorption from depth",
     "Material.vary": "render.rt folds it into colour and roughness",
     "Material.name": "only names the part",
     "Material.shader": "parsed into sk",
@@ -356,8 +357,9 @@ camera((0,-4,1),(0,0,0),fov=50)
 render(threads=1,bounces=4,bloom=0,denoise=false)
 """)
 
-        # Share one photo across two tile scales far from the world origin.
+        # An off-camera part prevents a shared shift for these two tile scales.
         direct("translated_photo", '(1048576,-1,0),(1048576,0,0),fov=20',
+            'other = box(1,1,1,at=(0,5,0))',
             f'left = box(1,1,2,at=(1048575.5,0.5,0)) | mat(texture="{hdr}",tscale=0.39)',
             f'right = box(1,1,2,at=(1048576.5,0.5,0)) | mat("steel",bump_tex="{hdr}",rough_tex="{hdr}",tscale=0.27,bump=0.8)',
             'sun((0.3,1,0.2),angle=0,strength=3)',
@@ -380,10 +382,10 @@ render(threads=1,ground=false,bounces=3,bloom=0,denoise=false)
         # Both shutter samples see strength 2, even if the cached frame started at zero.
         check(shutter(reflection(2)) == shutter(reflection("clamp(t*1000,0,2)")), "stale bump filtering during motion blur")
 
-        # A world-space float loses much of the checker pattern this far from the origin.
+        # Even a tiny positive lit value gates emission by the checker pattern.
         direct("translated_emitter", '(0,-65538,0),(0,-65536,0),fov=1',
             'wall = box(2,1,2,at=(0,-65535.5,0))',
-            'lamp = box(0.03125,0.03125,0.0625,at=(0.0625,-65536.03125,0)) | mat("neon",color=(1,0.5,0.2),shader="checker",scale=60,lit=1,emission=30)',
+            'lamp = box(0.03125,0.03125,0.0625,at=(0.0625,-65536.03125,0)) | mat("neon",color=(1,0.5,0.2),shader="checker",scale=60,lit=1e-50,emission=30)',
         )
 
         # Exercise repeated scattering without denoising away differences.
@@ -419,9 +421,11 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
 """)
 
         # Preserve small cells across a large translation and on a cell boundary.
-        for x, scale in [(65536, 32), (0, 2048)]:
-            direct(f"checker_{scale}", f'({x+0.25},-1,0.2),({x},0,0),fov=20',
-                f'wall = box(4,1,4,at=({x},0.5,0)) | mat(shader="checker",scale={scale},color=(1,0,0),color2=(0,1,0))',
+        for shader, x, scale, bump in [
+            ("checker", 65536, 32, 0), ("checker", 0, 2048, 0), ("voronoi", 65536, 32, 0.8),
+        ]:
+            direct(f"{shader}_{scale}", f'({x+0.25},-1,0.2),({x},0,0),fov=20',
+                f'wall = box(4,1,4,at=({x},0.5,0)) | mat(shader="{shader}",scale={scale},bump={bump},color=(1,0,0),color2=(0,1,0))',
                 'sun((0,1,0),angle=0,strength=3)',
             )
 
@@ -429,6 +433,16 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
         direct("rotated_checker", '(65536,-1,0),(65536,0,0),fov=20',
             'wall = box(3.3,1,3.3,at=(65536,0.5,0)) | rot(0,0,76,origin=(65536,0,0)) | mat(shader="checker",scale=128,color=(1,0,0),color2=(0,1,0))',
             'sun((0,1,0),angle=0,strength=3)',
+        )
+
+        direct("rotated_brush", '(0,-4,0),(0,0,0),fov=32',
+            'wall = box(3,3,0.2) | rot(90,0,0) | mat("steel",aniso=0.95,brush="spun",roughness=0.35)',
+            'sun((0.2,1,-0.25),angle=0,strength=3)',
+        )
+
+        direct("translated_finish", '(1048576,-1,0),(1048576,0,0),fov=20',
+            'wall = box(4,1,0.4,at=(1048576,0.5,0)) | mat("steel",roughness=0.14,wear=1,rough_var=1,round=0.075)',
+            'sun((0.2,1,0),angle=0,strength=3)',
         )
 
         # Both sides of the rounded silhouette move if vertices round in world space.
@@ -451,6 +465,64 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
         direct("windows", '(-1,-7,4),(-1,3,4),fov=36',
             'wall = box(8,2,8,at=(-1,3,4)) | mat("windows",scale=2,lit=0.5)',
             ground=True,
+        )
+
+        # Just above the whole-floor and office-group cutoffs for the visible pane.
+        for floor, lit in [(29, 0.4904882114), (4, 0.8086520434)]:
+            direct(f"window_cutoff_{floor}", f'(0.25,-2,{floor+0.6}),(0.25,0,{floor+0.6}),fov=10',
+                f'wall = box(6,1,32,z0=0) | mat("windows",scale=1,lit={lit})',
+                size="16x12", spp=1,
+            )
+            check(any(rgb(tmp / "cpu.png", "16x12")), "unlit cutoff fixture")
+
+        # This floor has four bays per office, but the floating-point width rounds to five.
+        direct("window_bays", '(4455.25,-2,145.6),(4455.25,0,145.6),fov=10',
+            'wall = box(32,1,160,at=(4451,0,80)) | mat("windows",scale=1,lit=0.27)',
+            size="16x12", spp=1,
+        )
+        check(any(rgb(tmp / "cpu.png", "16x12")), "unlit bay fixture")
+
+        # Each value rounds onto a branch boundary in single precision.
+        def boundary(name, material, bounces=5, denoise="true", power=100, extra_light="", aperture=0):
+            fixture(name, "32x20", 4, f"""
+ball = sphere(1,segs=24,rings=16,at=(0,0,1)) | mat({material})
+{extra_light}
+light("area",at=(-2,-3,4),look=(0,0,1),size=(2,0.5),power={power})
+ground(shader="checker",scale=2)
+world(color=(0.1,0.1,0.1))
+camera((1,-4,3),(0,0,1),fov=32,aperture={aperture})
+render(threads=1,bounces={bounces},bloom=0,denoise={denoise})
+""")
+        boundary("near_opaque", '"steel",roughness=0.3,alpha=0.99999999', 2, "false")
+        boundary("near_clear", '"plastic",alpha=1e-50', 2, "false")
+        boundary("subsurface", '"plastic",subsurface=1,sss_radius=(0.17,0.27,0.31)', denoise="false")
+        boundary("near_smooth", '"glass",roughness=0.0300000001', denoise="false")
+        glass = '"glass",color=(0.99999999,1,1),depth=1e-8'
+        boundary("absorbing_glass", glass, denoise="false")
+        boundary("mirror_glass", '"glass",roughness=0.149999999')
+        boundary("mirror_metal", '"plastic",roughness=0.1,metallic=0.500000001')
+        boundary("mirror_transmission", '"plastic",roughness=0.1,transmission=0.500000001')
+        # This sRGB grey is just below 0.03 in linear light.
+        boundary("mirror_dark", '"plastic",roughness=0.1,color=(0.189748277,0.189748277,0.189748277)', power=800)
+
+        # Tiny positive values still consume draws before sampling the area light.
+        boundary("tiny_aperture", '"plastic"', denoise="false", aperture=1e-50)
+        boundary("tiny_sampling", '"steel",roughness=0.3,dirt=1e-50,transmission=1e-50,subsurface=1e-50,clearcoat=1e-50',
+                 denoise="false", extra_light='light("point",at=(-3,-2,4),radius=1e-50,power=10)')
+
+        # A single crossing isolates the shadow cutoff and absorption on exit.
+        for name, material, strength in [("shadow_cutoff", "alpha=0.999", 1000), ("absorbing_shadow", glass, 3)]:
+            direct(name, '(0,-2,0),(0,0,0),fov=20',
+                'wall = box(2,1,2,at=(0,0.5,0))',
+                f'shell = box(8,8,8) | mat({material})',
+                f'sun((0,1,0),angle=0,strength={strength})', size="16x12", spp=1,
+            )
+
+        # Bob only blocks light from below when the ground is fully opaque.
+        direct("ground_shadow", '(0,-4,1),(0,0,1),fov=20',
+            'wall = box(2,1,2,z0=0)',
+            'ground(alpha=0.99999999)',
+            'sun((0,1,0.5),angle=0,strength=3)', ground=True, size="16x12", spp=1,
         )
 
         # A narrow cone can round to zero width. A close light can have no shadow segment.

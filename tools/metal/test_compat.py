@@ -47,6 +47,8 @@ class Compat(unittest.TestCase):
         source = (ROOT / "src" / "render.rt").read_text()
         source = source.replace("held: &mut Held)", "held: &mut Held,\n)")
         source = re.sub(r"Bvh\s*::\s*build\s*\(", "Bvh :: build ( // test; keep arguments\n        extra_arg, ", source)
+        pieces = "pieces( // mesh; keep arguments\n        "
+        source = re.sub(r"(?m)^[ \t]*pieces\s*\(", "        " + pieces, source)
         bloom = 'let bl: Real = { let mode = ";"; custom_bloom(mode) };'
         source = re.sub(r"let\s+bl\s*=\s*[^;]+;", "// Bvh::build(old);\n    " + bloom, source)
         source = re.sub(r"(?m)^    let (?:rs|exp) = .*", r"    //\g<0>\n\g<0>", source)
@@ -55,6 +57,7 @@ class Compat(unittest.TestCase):
         setup, _ = convert("render", source).split("gpu::render")
         self.assertIn("extra_arg", setup)
         self.assertIn(bloom, setup)
+        self.assertIn(pieces, setup)
 
     def test_frame_hooks(self):
         source = (ROOT / "src" / "cli.rt").read_text() + "\n// load_images(sc)\n"

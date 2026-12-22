@@ -754,7 +754,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let (start, told) = (Instant::now(), told());
     // RawMat: its fourth vector has the metal and the glass.
     let number = |m: &[u8], i: usize| f32::from_ne_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]]);
-    let clear = blobs[4].chunks_exact(272).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
+    let clear = blobs[4].chunks_exact(304).any(|m| number(m, 56) > 0.0 && number(m, 48) < 1.0);
     let set = |card: &Card| if !blobs[10].is_empty() { AIR } else if !blobs[9].is_empty() { FUR }
         else if !card.driver.cuda || clear || triangles > 100_000 && !card.recent { PLAIN } else { INLINE };
     let mut slot = LOADED.lock().unwrap_or_else(|e| e.into_inner());

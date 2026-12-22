@@ -7,30 +7,32 @@ using namespace raytracing;
 constant float PI = M_PI_F;
 
 struct RawMat {
-    float4 color;       // xyz linear base, w alpha
+    float4 color;       // xyz linear base, w positive alpha
     float4 secondary;   // xyz color2, w shader_scale
     float4 emission;    // xyz emissive * emission_strength, w lit
     float4 pbr;         // metallic, roughness, transmission, ior
-    float4 finish;      // clearcoat, sheen, aniso, depth
-    float4 pattern;     // sk as float, bump, snow, tscale
-    float4 fx;          // round, wear, dirt, sss
-    float4 edge;        // xyz edge tint, w rough_var
+    float4 finish;      // clearcoat, sheen, anisotropic aspect ratio, absorbing medium
+    float4 pattern;     // sk, bump, snow/plank, tscale
+    float4 fx;          // uses local coordinates, wear, dirt, sss
+    float4 edge;        // xyz edge tint, w roughness variation
     float4 tex;         // xyz bbox centre, w half-height
-    float4 sssRadius;   // w bitcast: where a bent part's corners before the bend are, past its first edge record
-    float4 sssColor;    // w bitcast: 1-based clearcoat picture, and normal map times 65536 (0 = none)
-    float4 grain;       // xyz direction the piece runs in, w finish (0 or 1 = none, 2 solid, 3 cloth)
-    float4 thin;        // xyz its thinnest way across, w lumps of the finish to a unit of length
-    uint4 images;       // xyz 1-based colour, roughness, bump (0 = none), w brush
-    uint4 maps;         // clearcoat and normal map
-    long2 windowFaces;
-    float4 texLow;
+    float4 sssExtinction; // xyz inverse scattering radii, w last accepted alpha draw (bitcast)
+    float4 sssColor;    // w uncovered fraction (1 - alpha)
+    float4 medium;      // xyz extinction, w transmissive shadow weight
+    float4 grain;
+    float4 thin;
+    float4 detail;      // has rest positions, largest scattering radius, normal reflectance, floor cutoff
+    uint4 images;       // 1-based colour, roughness, bump; w brush mode
+    uint4 maps;         // clearcoat, normal map, slope mipmaps, two UNORM16 window tints
+    long2 windowFaces;  // seeds for negative and positive wall normals
+    float4 texLow;      // xyz part centre residual, w bitcast mask of part-relative photo axes
 };
 
 struct Mat {
     float3 base;
     float metallic, rough, transmission, ior, clearcoat, sheen, f0;
     float3 emit;
-    float alpha, cc_a;
+    float cc_a;
     float3 edge;
     float asp;
     float3 bt;          // brushed rough direction before projection, zero for default
@@ -76,7 +78,7 @@ struct Config {
     uint4 options;  // seed low, seed high, all opaque, transparent background
     World world;
     float4 posLow;  // camera position remainder after conversion to float
-    float4 origin;  // world position of the scene origin
+    float4 origin;  // xyz scene origin, w opaque ground
 };
 
 struct ImageInfo { uint width, height, offset; float aspect; float4 phase; };

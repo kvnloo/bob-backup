@@ -104,19 +104,17 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
             s.mat = as_type<uint>(at.n0.w);
             s.tri = tri;
             uint edge = as_type<uint>(at.n1.w);
-            if (edge != 0xffffffffu) {
-                const device float4 *v = sc.vertices + 3u * tri;
-                float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz;
-                float3 area = cross(e1, e2);
-                float radius = sc.materials[s.mat].fx.x;
-                float3 sides = float3(length(e2-e1), length(e2), length(e1));
-                float3 dist = bary * length(area) / max(sides, 1e-30f);
+            if (edge < 0x80000000u) {
+                bool rounded = false;
                 for (uint k = 0; k < 3; ++k) {
-                    float3 nb = sc.edges[3u*edge+k].xyz;
-                    if (dist[k] < radius && dot(nb,nb) > 0.0f)
-                        n = mix(n, nb, 0.5f - 0.5f * dist[k] / radius);
+                    float4 nb = sc.edges[3u*(edge-1u)+k];
+                    float dist = bary[k] * nb.w;
+                    if (nb.w > 0.0f && dist < 1.0f) {
+                        n = mix(n, nb.xyz, 0.5f - 0.5f * dist);
+                        rounded = true;
+                    }
                 }
-                n = unit(n);
+                if (rounded) n = unit(n);
             }
             s.t = advance + h.distance;
             s.p = origin + d * h.distance;
@@ -139,24 +137,6 @@ inline bool surface(const thread Scene &sc, float3 o, float3 d, float maxT, thre
     return true;
 }
 
-// What of the light along d passes triangle tri, `distance` from where the ray began.
-inline float3 passes(const thread Scene &sc, uint tri, float3 d, float distance) {
-    const device RawMat &m = sc.materials[as_type<uint>(sc.attrs[tri].n0.w)];
-    float alpha = saturate(m.color.w);
-    float tm = alpha * saturate(m.pbr.z) * (1.0f - saturate(m.pbr.x));
-    if (alpha >= 1.0f && tm <= 0.0f) return 0.0f;
-    float c = dot(sc.attrs[tri].plane.xyz, d);
-    float ior = max(1.0001f, m.pbr.w);
-    // As on the CPU: leaving a medium with an absorption depth, Fresnel uses
-    // the angle outside, so the sun still reaches the bottom of a pond.
-    float fr = fresnel_dielectric(abs(c), (c < 0.0f || m.finish.w > 0.0f) ? ior : 1.0f / ior);
-    float3 tint = 1.0f;
-    if (m.finish.w > 0.0f) {
-        if (c >= 0.0f) tint = pow(max(m.color.xyz, 1e-4f), float3(distance / m.finish.w));
-    } else if (c < 0.0f) tint = m.color.xyz;
-    return (1.0f-alpha) + tint * (tm*(1.0f-fr));
-}
-
 // Opaque scenes only need one any-hit query. Otherwise follow consecutive
 // hits to account for cutouts and the Fresnel loss through glass.
 #ifdef BOB_FUR
@@ -165,10 +145,7 @@ inline float3 passes(const thread Scene &sc, uint tri, float3 d, float distance)
 #define PAST_FUR(tr) tr
 #endif
 inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT, uint source) {
-    if (floor_distance(*sc.cfg, o, d, maxT) < maxT) {
-        const device RawMat &gm = sc.materials[sc.cfg->counts.x];
-        if (gm.color.w >= 1.0f && (gm.pbr.z <= 0.0f || gm.pbr.x >= 1.0f)) return 0.0f;
-    }
+    if (sc.cfg->origin.w != 0.0f && floor_distance(*sc.cfg, o, d, maxT) < maxT) return 0.0f;
     float lo = 1e-7f;
     if (sc.cfg->counts.w == 0u || maxT <= lo) return PAST_FUR(1.0f);
     intersector<triangle_data> isect;
@@ -192,8 +169,23 @@ inline float3 visibility(const thread Scene &sc, float3 o, float3 d, float maxT,
         lo = as_type<float>(as_type<uint>(h.distance) + 1u); // next positive float
         uint tri = h.primitive_id;
         if (tri == source) continue;
-        if (sc.cfg->options.z) return 0.0f;
-        tr *= passes(sc, tri, d, h.distance);
+        const device RawMat &m = sc.materials[as_type<uint>(sc.attrs[tri].n0.w)];
+        if (m.color.w == 0.0f) continue;
+        float tm = m.medium.w;
+        if (tm == 0.0f) {
+            tr *= m.sssColor.w;
+            if (max3(tr) < 1e-3f) return 0.0f;
+            continue;
+        }
+        float c = dot(sc.attrs[tri].plane.xyz, d);
+        float ior = m.pbr.w;
+        // For an absorbing medium the shadow direction is measured outside.
+        float fr = fresnel_dielectric(abs(c), (c < 0.0f || m.finish.w > 0.0f) ? ior : 1.0f / ior);
+        float3 tint = 1.0f;
+        if (m.finish.w > 0.0f) {
+            if (c >= 0.0f) tint = exp(-m.medium.xyz * h.distance);
+        } else if (c < 0.0f) tint = m.color.xyz;
+        tr *= m.sssColor.w + tint * (tm*(1.0f-fr));
         if (max3(tr) < 1e-3f) return 0.0f;
     }
     return PAST_FUR(tr);

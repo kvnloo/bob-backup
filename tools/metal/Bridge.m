@@ -95,7 +95,7 @@ static BobPipelines *pipelines(const char *shader, Error err) {
         }
         // Empty inputs share a read-only placeholder large enough for a RawMat
         // and usable as a zero-area triangle in an empty scene.
-        static const uint8_t zeros[17 * 16] = {};
+        static const uint8_t zeros[19 * 16] = {};
         p->empty = [device newBufferWithBytes:zeros length:sizeof(zeros) options:MTLResourceStorageModeShared];
         cached = p;
         return cached;
@@ -318,7 +318,7 @@ int bob_render(const char *shader_source, const Blob *buffers, const float *sett
         if (buffers[1].length < triangles * 48 || buffers[2].length < triangles * 64 ||
             buffers[5].length < (NSUInteger)layout[5] * 112 || buffers[6].length < (NSUInteger)layout[6] * 16)
             return fail(err, @"Incomplete Metal triangle, light or emitter data");
-        if (buffers[3].length % 16 || buffers[4].length % (17 * 16) || buffers[7].length % 32 || buffers[8].length % 16)
+        if (buffers[3].length % 16 || buffers[4].length % (19 * 16) || buffers[7].length % 32 || buffers[8].length % 16)
             return fail(err, @"Unaligned Metal edge, material or texture buffer length");
 
         BobPipelines *p = pipelines(shader_source, err);

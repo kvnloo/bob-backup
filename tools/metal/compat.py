@@ -34,10 +34,12 @@ def convert(name: str, source: str, *, backend="metal") -> str:
         sub(re.escape(old), lambda _: new, expected)
 
     def binding(var: str, replace=None, prefix: str = "") -> str:
-        # A semicolon inside a block, string or line comment does not end a let.
+        return statement(rf"let\s+{var}\s*(?::[^=;]+)?=\s*" + prefix, replace)
+
+    def statement(head: str, replace=None) -> str:
+        # A semicolon inside a block, string or line comment does not end a statement.
         nonlocal source
-        pattern = rf"^[ \t]*let\s+{var}\s*(?::[^=;]+)?=\s*" + prefix
-        (start,) = re.finditer(pattern, source, re.M)
+        (start,) = re.finditer(r"^[ \t]*" + head, source, re.M)
         depth = 0
         for token in _DELIMITERS.finditer(source, start.start()):
             ch = token[0]
@@ -52,7 +54,7 @@ def convert(name: str, source: str, *, backend="metal") -> str:
                 if not depth:
                     break
                 depth -= 1
-        raise ValueError(f"{name}: unterminated let {var}")
+        raise ValueError(f"{name}: unterminated statement matching {head!r}")
 
     gap = r"(?:\s|//[^\n]*\n)*"
 
@@ -193,7 +195,8 @@ fn bob_usage()""" % usage)
         hook("clock: &dyn Fn() -> Real", r"metal: bool, \g<0>", prefix="")
         hook("held: &mut Held) -> Image", "held: &mut Held) -> Result<Image, String>", prefix="")
         hook("let rs = &sc.render;", r"\g<0>\n    let mut metal_bounds = Vec::new();")
-        hook("let (plo, phi) = extent(vs);", r"\g<0>\n        if metal { metal_bounds.push(if bent { extent(&m.verts) } else { (plo, phi) }); }")
+        statement(pattern("pieces("), lambda head, args: head + args + """;
+        if metal { metal_bounds.resize(mats.len(), if bent { extent(&m.verts) } else { (plo, phi) }); }""")
         binding(r"\w+", lambda head, build: head + """if metal
         && !(rs.photo && sc.camera.focus <= rl(0.0) && rs.frames <= rl(1.0))
         && (held.gain > rl(0.0) || !rs.meter || rs.tonemap > 2 && rs.tonemap < 6) {

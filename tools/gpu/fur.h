@@ -102,7 +102,6 @@ inline Mat strand_material(const thread Scene &sc, const thread Hit &s) {
     m.metallic = m.transmission = m.f0 = m.clearcoat = m.sheen = 0.0f;
     m.ior = 1.55f;
     m.emit = 0.0f;
-    m.alpha = saturate(raw.color.w);
     m.cc_a = s.off;
     m.edge = s.ng;  // the way of the strand
     m.asp = 1.0f;   // how much of what goes through it is not yet counted

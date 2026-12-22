@@ -5,23 +5,23 @@ inline float3 limit_energy(float3 v, float cap) {
     return cap > 0.0f && peak > cap ? v * (cap / peak) : v;
 }
 
-// eval_material() at p on triangle tri. A part that bind() bent has it as it was before the bend, so
-// that patterns and brushed grooves stay on it.
+// Evaluate patterns in the original frame, then return shading directions to world space.
 inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 p, float3 local, thread float3 &n,
                        uint tri, float3 d, float fp, float pix) {
-    uint rest = as_type<uint>(raw.sssRadius.w);
+    bool rest = raw.detail.x != 0.0f;
     Sheet sheet;
     sheet.at = sheet.u = sheet.v = 0.0f;
-    if (rest == 0u && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
+    if (!rest && raw.pattern.w >= 0.0f) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
     const device float4 *v = sc.vertices + 3u * tri;
-    const device float4 *first = sc.edges + 3u * as_type<uint>(sc.attrs[tri].n1.w), *r = first + rest;
+    const device float4 *r = sc.edges + 3u * (as_type<uint>(sc.attrs[tri].n1.w) & 0x7fffffffu);
     float3 e1 = v[1].xyz - v[0].xyz, e2 = v[2].xyz - v[0].xyz, q = p - v[0].xyz;
     float3 z = cross(e1, e2);
     float area = max(dot(z, z), 1e-30f);
     float2 uv = float2(dot(cross(q, e2), z), dot(cross(e1, q), z)) / area;
     if (raw.pattern.w < 0.0f) {
         // Pictures on by UVs: Ctx::uv in render.rt.
-        const device float4 *t = first + uint(-raw.pattern.w);
+        const device float4 *t = r;
+        r += 3;
         float3 at = t[0].xyz, s1 = t[1].xyz - at, s2 = t[2].xyz - at;
         if (at.z * t[1].z * t[2].z > 0.0f) {
             float turn = s1.x*s2.y - s2.x*s1.y;
@@ -33,16 +33,16 @@ inline Mat material_at(const thread Scene &sc, const device RawMat &raw, float3 
             sheet.v = unit_or_z(turn < 0.0f ? -v : v);
         }
     }
-    if (rest == 0u) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
+    if (!rest) return eval_material(raw, p, local, n, d, fp, sc.info, sc.pixels, sheet);
     float3 a = r[0].xyz, r1 = r[1].xyz - a, r2 = r[2].xyz - a;
     float3x3 from = transpose(triangle_frame(e1, e2)), to = triangle_frame(r1, r2);
     n = to * (from * n);
     sheet.u = to * (from * sheet.u);
     sheet.v = to * (from * sheet.v);
-    float3 restPoint = a + r1*uv.x + r2*uv.y;
-    Mat m = eval_material(raw, restPoint, restPoint - raw.tex.xyz, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
-    m.bt = transpose(from) * (transpose(to) * m.bt);
+    float3 restLocal = a + r1*uv.x + r2*uv.y;
+    Mat m = eval_material(raw, raw.tex.xyz + restLocal, restLocal, n, to * (from * d), fp, sc.info, sc.pixels, sheet);
     n = transpose(from) * (transpose(to) * n);
+    if (raw.images.w) m.bt = transpose(from) * (transpose(to) * m.bt);
     return m;
 }
 
@@ -121,18 +121,18 @@ inline float3 sample_diffuse(float3 n, thread Rng &rng) {
 inline bool scatter(const thread Scene &sc, const device RawMat &raw, thread Mat &m,
                     thread Hit &s, thread float &eps, thread float3 &n, thread float3 &wo,
                     thread float3 &beta, thread Rng &rng) {
-    float weight = saturate(raw.fx.w) * (1.0f - m.metallic);
+    float weight = raw.fx.w * (1.0f - m.metallic);
     if (rng.f() >= 0.5f * weight) {
         m.base *= 1.0f - weight;
         beta /= 1.0f - 0.5f * weight;
         return true;
     }
-    float3 alb = saturate(max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base);
-    float3 a = min(alb, 0.999f);
-    float3 extinction = 1.0f / max(raw.sssRadius.xyz, 1e-7f);
+    float3 alb = max3(raw.sssColor.xyz) > 0.0f ? raw.sssColor.xyz : m.base;
+    float3 a = clamp(alb, 0.0f, 0.999f);
+    float3 extinction = raw.sssExtinction.xyz;
     float3 sigma = extinction * (1.0f - exp(a * (-5.09406f + a * (2.61188f - a * 4.31805f))));
     // Match walk() in render.rt: refract the incoming diffuse sample into the critical cone.
-    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f * alb);
+    float3 w = (1.0f - fresnel_dielectric(dot(n,wo),m.ior)) / (0.8f + 0.2f * saturate(alb));
     float2 r = rng.pair();
     float3 d = cosine_sample(-s.ng, r.x, r.y / (m.ior * m.ior));
     float3 o = s.p - s.ng*eps;
@@ -317,6 +317,12 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         eps = epsilon_at(s.p + cfg.origin.xyz);
     }
     float dist = s.t - seg;
+    if (!cfg.options.z && raw.sssColor.w > 0.0f &&
+        (raw.color.w == 0.0f || rng.draw() > as_type<uint>(raw.sssExtinction.w))) {
+        if (++passes > 64) return false;
+        seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
+        return true;
+    }
     float3 point = s.p;
     // Refine the texture lookup on the triangle plane without moving the next ray.
     if (raw.images.z && s.tri != 0xffffffffu) {
@@ -327,14 +333,16 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
             point += fma(d, float3(residual / slope), offset);
     }
     float3 local = point - raw.tex.xyz;
-    if (raw.pattern.x != 0.0f && s.tri != 0xffffffffu) {
+    if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
         // Add short ray displacements in part space before world rounding loses them.
         local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
         local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
-        float4 plane = sc.attrs[s.tri].plane;
-        float residual = plane.w - dot(plane.xyz, local);
-        float slope = dot(plane.xyz, d);
-        if (abs(slope) > 1e-5f) local += d * (residual / slope);
+        if (raw.pattern.x != 0.0f) {
+            float4 plane = sc.attrs[s.tri].plane;
+            float residual = plane.w - dot(plane.xyz, local);
+            float slope = dot(plane.xyz, d);
+            if (abs(slope) > 1e-5f) local += d * (residual / slope);
+        }
     }
 
 #ifdef BOB_FUR
@@ -361,13 +369,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         m.cc_a = max(m.cc_a,blur*blur);
     }
     if (dot(n,s.ng) < 0.0f) n = s.n;
-    if (m.alpha < 1.0f && (m.alpha <= 0.0f || rng.f() >= m.alpha)) {
-        if (++passes > 64) return false;
-        // Advance the same ray past the cutout. Restarting at the rounded
-        // hit point can count a large triangle twice and inflate coverage.
-        seg = max(s.t + eps, as_type<float>(as_type<uint>(s.t) + 1u));
-        return true;
-    }
+
 #ifdef BOB_AIR
     if (bounce == 0u) path.far = travel;
 #endif
@@ -418,7 +420,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         float eta = s.front ? m.ior : 1.0f/m.ior;
         float k = 1.0f/eta;
         float3 t, b;
-        onb(n, t, b);
+        if (!smooth) onb(n, t, b);
         bool reflectRay = false;
         float3 nd = d;
         // Resample masked microfacets as in the CPU dielectric path.
@@ -452,7 +454,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
             beta *= k*k;
             extinction = 0.0f;
             if (s.front) {
-                if (raw.finish.w > 0.0f) extinction = -log(max(raw.color.xyz,1e-4f)) / raw.finish.w;
+                if (raw.finish.w > 0.0f) extinction = raw.medium.xyz;
                 else beta *= m.base;
                 tint *= m.base;
             }
@@ -464,7 +466,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     }
 
     if (guide) tint *= mix(float3(m.f0), m.base, m.metallic);
-    if (raw.fx.w > 0.0f && s.front && max3(raw.sssRadius.xyz) > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,eps,n,wo,beta,rng)) return false;
+    if (raw.fx.w > 0.0f && s.front && raw.detail.y > travel * cfg.params.z * 4.0f && !scatter(sc,raw,m,s,eps,n,wo,beta,rng)) return false;
     float3 probs = lobe_probs(m,dot(n,wo));
     float3 po = s.p + s.ng * eps;
 #ifdef BOB_FUR
