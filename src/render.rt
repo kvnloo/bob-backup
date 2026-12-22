@@ -217,7 +217,7 @@ fn quads(nodes: &Vec<Node>, tris: &Vec<Tri>) -> (Vec<Quad>, Vec<u32>) {
 }
 
 impl Bvh {
-    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>) -> Bvh {
+    fn build(mut tris: Vec<Tri>, mut attrs: Vec<TriAttr>, emitters: &mut Vec<usize>) -> Bvh {
         let n = tris.len();
         let mut boxes: Vec<Bin> = room(n);
         for t in &tris {
@@ -337,6 +337,10 @@ impl Bvh {
         while k < n {
             (*q.at_mut((*idx.at(k)))) = k;
             k += 1;
+        }
+        // Preserve scene order for sampling while triangle storage follows the BVH.
+        for id in emitters.iter_mut() {
+            *id = *q.at(*id);
         }
         idx = Vec::new();
         let mut i = 0;
@@ -2742,6 +2746,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
             }
         }
     }
+    let mut emitters = Vec::new();
     let mut tris: Vec<Tri> = room(est);
     let mut attrs: Vec<TriAttr> = room(est);
     let mut tex: Vec<Place> = Vec::new();
@@ -2809,6 +2814,11 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
         let from = tris.len();
         add_tris(&sh, mi, eb, &mut tris, &mut attrs, &mut lo, &mut hi);
+        if mt.emissive.mul(mt.emission_strength).max_comp() > rl(0.0) {
+            for id in from..tris.len() {
+                emitters.put(id);
+            }
+        }
         let at = (plo.add(phi).mul(rl(0.5)), (phi.z - plo.z) * 0.5, AXES[0], AXES[2]);
         pieces(m, vs, &sh.idx, if bent { &flat } else { &tris }, if bent { 0 } else { from }, &mut attrs, from, &mt, at, unit, &mut mats, &mut tex, &mut alike);
     }
@@ -2822,7 +2832,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     }
     (lo, hi) = (held.lo, held.hi);
     let ntris = tris.len();
-    let bvh = Bvh::build(tris, attrs);
+    let bvh = Bvh::build(tris, attrs, &mut emitters);
     let t_bvh = clock() - t_start;
     let ground = if rs.ground && !rs.transparent {
         mats.put(rs.ground_mat.clone());
@@ -2892,26 +2902,25 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
     // Light crosses a glass of water through six surfaces or more before it reaches a lamp.
     let bounces = if rs.deep && mats.iter().any(|m| m.transmission > rl(0.5)) { 12 } else { rs.bounces };
     let mut ctx = Ctx { bvh: &bvh, mats: &mats, lights: &rlights, world: &world, ground, bounces, clamp: rs.clamp, opaque: &opaque, tex: &tex, emit_tri: Vec::new(), emit_le: Vec::new(), emit_ng: Vec::new(), emit_lum: Vec::new(), emit_cdf: Vec::new(), emit_total: rl(0.0), pix: cam.tan_half * 2.0 / h.f64_in(), env: &env, edges: &edges, imgs: &sc.images, clear: rs.transparent };
-    let mut k = 0;
-    while k < bvh.tris.len() {
+    for id in &emitters {
+        let k = *id;
         let m = &(*mats.at((*bvh.attrs.at(k)).mat as usize));
         let le = m.emissive.mul(m.emission_strength);
-        if le.max_comp() > rl(0.0) {
-            let cr = bvh.tris[k].e1.cross(bvh.tris[k].e2);
-            let cl = cr.len();
-            let ll = le.lum();
-            let pw = ll * cl * 0.5;
-            if pw > rl(0.0) {
-                ctx.emit_total += pw;
-                ctx.emit_tri.put(k.u32_in());
-                ctx.emit_le.put(le);
-                ctx.emit_ng.put(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
-                ctx.emit_lum.put(ll);
-                ctx.emit_cdf.put(ctx.emit_total);
-            }
+        let t = &(*bvh.tris.at(k));
+        let cr = t.e1.cross(t.e2);
+        let cl = cr.len();
+        let ll = le.lum();
+        let pw = ll * cl * 0.5;
+        if pw > rl(0.0) {
+            ctx.emit_total += pw;
+            ctx.emit_tri.put(k.u32_in());
+            ctx.emit_le.put(le);
+            ctx.emit_ng.put(if cl > rl(1e-300) { cr.mul(1.0 / cl) } else { vf(0.0, 0.0, 1.0) });
+            ctx.emit_lum.put(ll);
+            ctx.emit_cdf.put(ctx.emit_total);
         }
-        k = k.up();
     }
+    discard(emitters);
     let spp = if rs.spp < 1 { 1 } else { rs.spp };
     let threads = if rs.threads > 0 { rs.threads } else { 1 };
     let aspect = rl(w.f64_in()) / h.f64_in();
@@ -3043,7 +3052,7 @@ pub fn visibility(sc: &Scene) -> Visibility {
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
     }
-    let bvh = Bvh::build(tris, attrs);
+    let bvh = Bvh::build(tris, attrs, &mut Vec::new());
     let cam = frame_camera(sc, &bvh.tris, lo, hi, rl(w.f64_in()) / h.f64_in());
     let ground_z = if rs.ground && !rs.transparent { Some(lo.z) } else { None };
     // Each part's pixels, and their bounds: left, top, right, bottom.
