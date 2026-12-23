@@ -1,0 +1,1648 @@
+// unwrap(): UVs for a part's triangles, cut into flat pieces.
+//
+// Edges sharper than `angle` degrees, and the part's borders, are seams. Each
+// piece between seams is cut into a disk (a closed piece along a slit, a
+// piece with several borders by joining them, a handle by a path through its
+// deepest point), laid flat by the least squares conformal map (Levy et al.,
+// SIGGRAPH 2002), and the pieces are packed into the unit square, `margin`
+// apart. A piece whose map would fold is cut further and tried again.
+
+use crate::at::cold::{At, AtMut};
+use crate::conv::{Strict, ToI64, ToU32};
+use crate::math::*;
+use crate::mesh::*;
+use crate::real::{rl, Real};
+use crate::text::st;
+
+/// No triangle, vertex, half-edge or loop.
+const NONE: u32 = 0xffff_ffff;
+const PI: Real = rl(3.141592653589793);
+
+/// The UVs of every triangle corner of `m`, in the unit square, with seams
+/// where an edge turns more than `angle` degrees, and `margin` between pieces.
+pub fn unwrap(m: &Mesh, angle: Real, margin: Real) -> Result<Vec<V3>, String> {
+    let (vs, ts) = m.tri_mesh();
+    let nt = ts.len();
+    if nt == 0 {
+        return Err(st("unwrap: needs faces"));
+    }
+    let nv = vs.len();
+    // A normal for each triangle with an area, and which those are.
+    let mut norm: Vec<V3> = filled(nt, V3::zero());
+    let mut active: Vec<bool> = filled(nt, false);
+    for t in 0..nt {
+        let c = *ts.at(t);
+        let n = (*vs.at(c[1] as usize)).sub(*vs.at(c[0] as usize)).cross((*vs.at(c[2] as usize)).sub(*vs.at(c[0] as usize)));
+        if n.len2() > rl(0.0) {
+            (*active.at_mut(t)) = true;
+            (*norm.at_mut(t)) = n.norm();
+        }
+    }
+    // The triangles of each edge, as half-edges (triangle * 3 + corner) by
+    // the edge's sorted endpoints: seams are found, and edges paired, there.
+    let mut keys: Vec<u64> = room(nt.times(3));
+    for t in 0..nt {
+        let c = *ts.at(t);
+        let mut k = 0;
+        while k < 3 {
+            let (a, b) = (c[k], c[(k + 1) % 3]);
+            keys.put(if a < b { pkey(a, b) } else { pkey(b, a) });
+            k += 1;
+        }
+    }
+    let ord = sort_order(&keys);
+    let cos_lim = (angle * PI / 180.0).cos();
+    // seam[h]: the edge of half-edge h is cut; twin[h]: the other side of it.
+    let mut seam: Vec<bool> = filled(nt.times(3), false);
+    let mut twin: Vec<u32> = filled(nt.times(3), NONE);
+    let mut parent: Vec<usize> = iota(nt);
+    let mut i = 0;
+    while i < ord.len() {
+        let key = (*keys.at((*ord.at(i))));
+        let mut j = i + 1;
+        while j < ord.len() && (*keys.at((*ord.at(j)))) == key {
+            j += 1;
+        }
+        let (mut n_act, mut h0, mut h1) = (0u32, NONE, NONE);
+        let mut x = i;
+        while x < j {
+            let h = (*ord.at(x));
+            if (*active.at(h / 3)) {
+                if n_act == 0 {
+                    h0 = h.u32_in();
+                } else if n_act == 1 {
+                    h1 = h.u32_in();
+                }
+                n_act = n_act.plus(1);
+            }
+            x += 1;
+        }
+        // Cut where the edge has no second triangle, is non-manifold, or is sharp.
+        let mut cut = n_act != 2;
+        if n_act == 2 {
+            let (t0, t1) = (h0 as usize / 3, h1 as usize / 3);
+            (*twin.at_mut(h0 as usize)) = h1;
+            (*twin.at_mut(h1 as usize)) = h0;
+            if t0 == t1 || (*norm.at(t0)).dot((*norm.at(t1))) < cos_lim {
+                cut = true;
+            }
+        }
+        if cut {
+            let mut x = i;
+            while x < j {
+                (*seam.at_mut((*ord.at(x)))) = true;
+                x += 1;
+            }
+        } else {
+            join(&mut parent, h0 as usize / 3, h1 as usize / 3);
+        }
+        i = j;
+    }
+    discard(keys);
+    discard(norm);
+    // Each triangle's piece, numbered in order of first appearance.
+    let mut isl: Vec<u32> = filled(nt, NONE);
+    let mut root_isl: Vec<u32> = filled(nt, NONE);
+    let mut ni = 0usize;
+    for t in 0..nt {
+        if *active.at(t) {
+            let r = root(&mut parent, t);
+            if (*root_isl.at(r)) == NONE {
+                (*root_isl.at_mut(r)) = ni.u32_in();
+                ni = ni.plus(1);
+            }
+            (*isl.at_mut(t)) = (*root_isl.at(r));
+        }
+    }
+    discard(parent);
+    discard(root_isl);
+    discard(active);
+    let mut tri_of: Vec<Vec<u32>> = lists(ni);
+    for t in 0..nt {
+        let s = (*isl.at(t));
+        if s != NONE {
+            tri_of.at_mut(s as usize).put(t.u32_in());
+        }
+    }
+    // Each piece cut into disks, then all packed into the square. The scratch
+    // vectors are shared by the pieces and only their own entries touched.
+    let mut loop_of: Vec<u32> = filled(nt.times(3), NONE);
+    let mut loc_of: Vec<u32> = filled(nt, NONE);
+    let mut corner_uv: Vec<V3> = filled(nt.times(3), V3::zero());
+    let mut piece_of: Vec<u32> = filled(nt, NONE);
+    let mut boxes: Vec<[Real; 5]> = Vec::new();
+    let mut todo: Vec<Vec<u32>> = tri_of;
+    let mut steps = 0;
+    while !todo.is_empty() {
+        steps = steps.plus(1);
+        if steps > 5000 {
+            return Err(st("unwrap: the part is too tangled to lay flat"));
+        }
+        let piece = match todo.pop() {
+            Some(p) => p,
+            None => return Err(st("unwrap: the part is too tangled to lay flat")),
+        };
+        let mut bbox = [rl(0.0); 5];
+        let kind = island_step(&piece, &ts, &vs, &mut seam, &twin, &mut loop_of, &mut loc_of, &mut corner_uv, &mut bbox)?;
+        if kind == 0 {
+            let id = boxes.len();
+            let mut a3 = rl(0.0);
+            for t in &piece {
+                (*piece_of.at_mut(*t as usize)) = id.u32_in();
+                a3 += tri_area(&vs, &ts, *t as usize);
+            }
+            // The box in a common texel density: the UVs scaled so their area is
+            // as the part's is.
+            let k = (a3 / fmax(bbox[4], rl(1e-30))).sqrt();
+            boxes.put([bbox[0], bbox[1], bbox[2] * k, bbox[3] * k, k]);
+        } else if kind == 2 {
+            // The map folded: cut the piece in two, or every triangle apart.
+            let mut comps: Vec<Vec<u32>> = Vec::new();
+            let mut cut = false;
+            if piece.len() > 4 {
+                cut = split_in_half(&piece, &ts, &vs, &mut seam, &twin, &mut loop_of, &mut loc_of);
+                comps = components(&piece, &seam, &twin);
+            }
+            if cut && !comps.is_empty() {
+                for c in comps {
+                    todo.put(c);
+                }
+            } else {
+                for t in &piece {
+                    let ti = *t as usize;
+                    let mut k = 0;
+                    while k < 3 {
+                        (*seam.at_mut(ti.times(3).plus(k))) = true;
+                        k += 1;
+                    }
+                    let mut one: Vec<u32> = Vec::new();
+                    one.put(*t);
+                    todo.put(one);
+                }
+            }
+        } else {
+            let comps = components(&piece, &seam, &twin);
+            if comps.len() > 1 {
+                for c in comps {
+                    todo.put(c);
+                }
+            } else {
+                todo.put(piece);
+            }
+        }
+    }
+    discard(loop_of);
+    discard(loc_of);
+    let (off, scale) = pack(&boxes, margin);
+    // Out as uv.rt keeps them: the points of each triangle, then its UVs.
+    let mut out: Vec<V3> = room(nt.times(6));
+    for t in 0..nt {
+        let c = *ts.at(t);
+        let mut k = 0;
+        while k < 3 {
+            out.put(*vs.at(c[k] as usize));
+            k += 1;
+        }
+        let s = (*piece_of.at(t));
+        k = 0;
+        while k < 3 {
+            if s == NONE {
+                out.put(v3(rl(0.0), rl(0.0), rl(1.0)));
+            } else {
+                let p = (*corner_uv.at(t.times(3).plus(k)));
+                let b = (*boxes.at(s as usize));
+                let o = (*off.at(s as usize));
+                let mut qx = (p.x - b[0]) * b[4];
+                let mut qy = (p.y - b[1]) * b[4];
+                if o.z > rl(0.5) {
+                    // The box went in turned: turn its points the same way.
+                    let t0 = qx;
+                    qx = qy;
+                    qy = b[2] - t0;
+                }
+                out.put(v3((qx + o.x) * scale, (qy + o.y) * scale, rl(1.0)));
+            }
+            k += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// The root of `i`'s set, with every set on the way pointed at it.
+#[inline(never)]
+fn root(p: &mut Vec<usize>, i: usize) -> usize {
+    let mut r = i;
+    while (*p.at(r)) != r {
+        r = (*p.at(r));
+    }
+    let mut j = i;
+    while (*p.at(j)) != j {
+        let next = (*p.at(j));
+        (*p.at_mut(j)) = r;
+        j = next;
+    }
+    r
+}
+
+#[inline(never)]
+fn join(p: &mut Vec<usize>, a: usize, b: usize) {
+    let (ra, rb) = (root(p, a), root(p, b));
+    if ra != rb {
+        (*p.at_mut(rb)) = ra;
+    }
+}
+
+/// The half-edge after `h` on the border: the next open edge turning around
+/// the vertex `h` ends at, through the triangles in between.
+#[inline(never)]
+fn next_border(seam: &Vec<bool>, twin: &Vec<u32>, h: usize) -> u32 {
+    let total = seam.len();
+    let mut g = (h / 3).times(3).plus((h % 3 + 1) % 3);
+    let mut steps = 0;
+    while steps <= total {
+        if *seam.at(g) {
+            return g.u32_in();
+        }
+        let tw = (*twin.at(g));
+        if tw == NONE {
+            return NONE;
+        }
+        g = (tw as usize / 3).times(3).plus(((tw as usize) % 3 + 1) % 3);
+        steps += 1;
+    }
+    NONE
+}
+
+/// Cuts (or rejoins) the edge of local half-edge `h`, on both of its sides.
+#[inline(never)]
+fn mark(seam: &mut Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, h: u32, on: bool) {
+    let g = (*tri0.at(h as usize / 3)) as usize * 3 + h as usize % 3;
+    (*seam.at_mut(g)) = on;
+    let tw = (*twin.at(g));
+    if tw != NONE {
+        (*seam.at_mut(tw as usize)) = on;
+    }
+}
+
+/// Numbers the border loops of the piece in `loop_of` (NONE for all of its
+/// half-edges at the start), and gives how many there are.
+#[inline(never)]
+fn border(tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>) -> Result<usize, String> {
+    let total = tri0.len().times(3);
+    for l in 0..total {
+        (*loop_of.at_mut((*tri0.at(l / 3)) as usize * 3 + l % 3)) = NONE;
+    }
+    let mut loops = 0usize;
+    for l in 0..total {
+        let h = (*tri0.at(l / 3)) as usize * 3 + l % 3;
+        if *seam.at(h) && (*loop_of.at(h)) == NONE {
+            let start = h;
+            let mut cur = h;
+            let mut first = true;
+            let mut steps = 0;
+            while (first || cur != start) && steps <= total {
+                first = false;
+                (*loop_of.at_mut(cur)) = loops.u32_in();
+                let nx = next_border(seam, twin, cur);
+                if nx == NONE {
+                    return Err(st("unwrap: the cut is not clean (try a smaller angle)"));
+                }
+                cur = nx as usize;
+                steps = steps.plus(1);
+            }
+            if cur != start {
+                return Err(st("unwrap: the cut does not close (try a smaller angle)"));
+            }
+            loops = loops.plus(1);
+        }
+    }
+    Ok(loops)
+}
+
+/// The Euler characteristic of the piece as cut: its corners are joined
+/// around a vertex wherever an edge between them is not cut, and each fan
+/// that is left counts as one vertex.
+#[inline(never)]
+fn euler(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loc_of: &Vec<u32>) -> i64 {
+    let nf = lt.len();
+    let mut cp: Vec<usize> = iota(nf.times(3));
+    let mut open_count = 0i64;
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            if *seam.at((*tri0.at(f)) as usize * 3 + k) {
+                open_count = open_count.plus(1);
+            } else {
+                let tw = (*twin.at((*tri0.at(f)) as usize * 3 + k));
+                // The corner of the shared vertex in the twin: the one it ends at.
+                let g = (*loc_of.at(tw as usize / 3)) as usize * 3 + (tw as usize % 3 + 1) % 3;
+                join(&mut cp, h, g);
+            }
+            k += 1;
+        }
+    }
+    let mut vcut = 0i64;
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            if root(&mut cp, h) == h {
+                vcut = vcut.plus(1);
+            }
+            k += 1;
+        }
+    }
+    let ecut = nf.i64().times(3).plus(open_count).over(2);
+    vcut.minus(ecut).plus(nf.i64())
+}
+
+/// The vertices of border loop `want`, in order, as the piece numbers them.
+#[inline(never)]
+fn ring_verts(tri0: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, loop_of: &Vec<u32>, want: u32, fan: &Vec<u32>, loc_of: &Vec<u32>) -> Vec<u32> {
+    let total = tri0.len().times(3);
+    let mut start = NONE;
+    for l in 0..total {
+        let h = (*tri0.at(l / 3)) as usize * 3 + l % 3;
+        if (*loop_of.at(h)) == want && *seam.at(h) {
+            start = h.u32_in();
+        }
+    }
+    let mut out: Vec<u32> = Vec::new();
+    if start == NONE {
+        return out;
+    }
+    let mut cur = start as usize;
+    let mut first = true;
+    let mut steps = 0;
+    while (first || cur != start as usize) && steps <= total {
+        first = false;
+        out.put((*fan.at((*loc_of.at(cur / 3) as usize) * 3 + cur % 3)));
+        let nx = next_border(seam, twin, cur);
+        if nx == NONE {
+            return out;
+        }
+        cur = nx as usize;
+        steps = steps.plus(1);
+    }
+    out
+}
+
+/// Hop distances over the piece from `src` (or from every vertex of `multi`
+/// when `src` is NONE), across uncut edges, with the vertices of `blocked`
+/// left out (but for `src` and `dst`). Gives the distance of each vertex
+/// (NONE where none) and the half-edge each was reached by.
+#[inline(never)]
+fn bfs(lt: &Vec<[u32; 3]>, tri0: &Vec<u32>, seam: &Vec<bool>, adj: &Vec<Vec<u32>>, src: u32, blocked: &Vec<bool>, dst: u32, multi: &Vec<bool>) -> (Vec<u32>, Vec<u32>) {
+    let n = adj.len();
+    let mut dist: Vec<u32> = filled(n, NONE);
+    let mut prev: Vec<u32> = filled(n, NONE);
+    let mut q: Vec<u32> = Vec::new();
+    if src == NONE {
+        for v in 0..n {
+            if multi.get(v).map_or(false, |b| *b) {
+                (*dist.at_mut(v)) = 0;
+                q.put(v.u32_in());
+            }
+        }
+    } else if (src as usize) < n {
+        (*dist.at_mut(src as usize)) = 0;
+        q.put(src);
+    }
+    let mut head = 0;
+    while head < q.len() {
+        let u = (*q.at(head));
+        head += 1;
+        let du = (*dist.at(u as usize));
+        for hh in adj.at(u as usize) {
+            let h = *hh as usize;
+            let g = (*tri0.at(h / 3)) as usize * 3 + h % 3;
+            if !*seam.at(g) {
+                let a = (*lt.at(h / 3))[h % 3];
+                let b = (*lt.at(h / 3))[(h % 3 + 1) % 3];
+                let y = if a == u { b } else { a };
+                let yb = blocked.get(y as usize).map_or(false, |x| *x);
+                if !(yb && y != src && y != dst) && (*dist.at(y as usize)) == NONE {
+                    (*dist.at_mut(y as usize)) = du.plus(1);
+                    (*prev.at_mut(y as usize)) = h as u32;
+                    q.put(y);
+                }
+            }
+        }
+    }
+    (dist, prev)
+}
+
+/// The half-edges from `src` to `dst` that `bfs` reached them by.
+#[inline(never)]
+fn path_from(lt: &Vec<[u32; 3]>, prev: &Vec<u32>, src: u32, dst: u32) -> Option<Vec<u32>> {
+    if dst != src && (*prev.at(dst as usize)) == NONE {
+        return None;
+    }
+    let mut out: Vec<u32> = Vec::new();
+    let mut v = dst;
+    let mut steps = 0;
+    while v != src && steps <= prev.len() {
+        steps += 1;
+        let h = (*prev.at(v as usize));
+        if h == NONE {
+            return None;
+        }
+        out.put(h);
+        let (a, b) = ((*lt.at(h as usize / 3))[h as usize % 3], (*lt.at(h as usize / 3))[(h as usize % 3 + 1) % 3]);
+        v = if b == v { a } else { b };
+    }
+    if v != src {
+        return None;
+    }
+    Some(out)
+}
+
+/// One step of a piece: its box when it lays flat, or a cut made (0 flat,
+/// 1 cut, 2 folded, to be cut more by the caller).
+#[inline(never)]
+fn island_step(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>, loc_of: &mut Vec<u32>, corner_uv: &mut Vec<V3>, bbox: &mut [Real; 5]) -> Result<u8, String> {
+    let nf = piece.len();
+    // The piece's own triangles and vertices, numbered from 0.
+    let mut lt: Vec<[u32; 3]> = room(nf);
+    let mut tri0: Vec<u32> = room(nf);
+    for f in 0..nf {
+        let t = (*piece.at(f));
+        tri0.put(t);
+        (*loc_of.at_mut(t as usize)) = f.u32_in();
+    }
+    // Corner fans: a vertex cut open is two piece vertices, one per side, so
+    // the border ring of a slitted piece does not touch itself.
+    let mut cp: Vec<usize> = iota(nf.times(3));
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            if !(*seam.at((*tri0.at(f)) as usize * 3 + k)) {
+                let tw = (*twin.at((*tri0.at(f)) as usize * 3 + k));
+                // The corner of the shared vertex in the twin: the one it ends at.
+                let g = (*loc_of.at(tw as usize / 3)) as usize * 3 + (tw as usize % 3 + 1) % 3;
+                join(&mut cp, h, g);
+            }
+            k = k.plus(1);
+        }
+    }
+    let mut fan: Vec<u32> = filled(nf.times(3), NONE);
+    let mut nloc = 0usize;
+    for h in 0..nf.times(3) {
+        let r = root(&mut cp, h);
+        if (*fan.at(r)) == NONE {
+            (*fan.at_mut(r)) = nloc.u32_in();
+            nloc = nloc.plus(1);
+        }
+        (*fan.at_mut(h)) = (*fan.at(r));
+    }
+    discard(cp);
+    for f in 0..nf {
+        let mut lc = [NONE; 3];
+        let mut k = 0;
+        while k < 3 {
+            lc[k] = (*fan.at(f.times(3).plus(k)));
+            k = k.plus(1);
+        }
+        lt.put(lc);
+    }
+    let mut pos: Vec<V3> = filled(nloc, V3::zero());
+    let mut adj: Vec<Vec<u32>> = lists(nloc);
+    for f in 0..nf {
+        let c = *ts.at((*tri0.at(f)) as usize);
+        let mut k = 0;
+        while k < 3 {
+            let l = (*lt.at(f))[k] as usize;
+            (*pos.at_mut(l)) = (*vs.at(c[k] as usize));
+            adj.at_mut(l).put((f.times(3).plus(k)).u32_in());
+            k += 1;
+        }
+    }
+    let nloops = border(&tri0, seam, twin, loop_of)?;
+    let chi = euler(&lt, &tri0, seam, twin, loc_of);
+    if nloops == 1 && chi == 1 {
+        // A disk: pin the farthest-apart pair first (LSCM's own choice), then
+        // pairs spread over the border, and keep the first map that does not
+        // fold. A pair across a slit is two points in space, so it is skipped.
+        let ring = ring_verts(&tri0, seam, twin, loop_of, 0, &fan, loc_of);
+        let n = ring.len();
+        let step = if n / 8 < 1 { 1 } else { n / 8 };
+        let mut fi = 0usize;
+        let mut fj = 0usize;
+        let mut fd = rl(-1.0);
+        let mut i = 0;
+        while i < n {
+            let pi = (*pos.at((*ring.at(i)) as usize));
+            let mut j = 0;
+            while j < n {
+                if (*ring.at(j)) != (*ring.at(i)) {
+                    let d = (*pos.at((*ring.at(j)) as usize)).sub(pi).len2();
+                    if d > fd {
+                        fd = d;
+                        fi = i;
+                        fj = j;
+                    }
+                }
+                j = j.plus(step);
+            }
+            i = i.plus(step);
+        }
+        let mut tries: Vec<[usize; 2]> = Vec::new();
+        if fd > rl(0.0) {
+            tries.put([fi, fj]);
+        }
+        let ks = [n / 2, n.times(3) / 8, n.times(5) / 8, n / 4];
+        let mut i = 0;
+        while i < n && tries.len() < 12 {
+            let mut ki = 0;
+            while ki < 4 && tries.len() < 12 {
+                let j = (i + ks[ki]) % n;
+                if (*ring.at(i)) != (*ring.at(j)) {
+                    tries.put([i, j]);
+                }
+                ki = ki.plus(1);
+            }
+            i = i.plus(step);
+        }
+        let mut uvs: Vec<V3> = Vec::new();
+        let mut best = rl(1e300);
+        let mut got = false;
+        let mut ki = 0;
+        while ki < tries.len() {
+            let t = *tries.at(ki);
+            let lr = lscm(&lt, &pos, &ring, t[0], t[1]);
+            if let Ok((cand, flips)) = lr {
+                if flips == 0 && ring_simple(&cand, &ring) {
+                    // Keep the least sheared map, and stop at a good one.
+                    let s = piece_stretch(&lt, &pos, &cand);
+                    if s < best {
+                        best = s;
+                        discard(uvs);
+                        uvs = cand;
+                        got = true;
+                        if s <= rl(1.2) {
+                            ki = tries.len();
+                        }
+                    } else {
+                        discard(cand);
+                    }
+                }
+            }
+            ki += 1;
+        }
+        if !got || best > rl(8.0) {
+            // No pin pair works, or none well: the circle map, which cannot fold.
+            let tuv = tutte(&lt, &pos, &ring, seam, twin, &tri0, loc_of);
+            let mut flips = 0u32;
+            for f in 0..nf {
+                let (i0, i1, i2) = ((*lt.at(f))[0], (*lt.at(f))[1], (*lt.at(f))[2]);
+                let (q0, q1, q2) = ((*tuv.at(i0 as usize)), (*tuv.at(i1 as usize)), (*tuv.at(i2 as usize)));
+                if sliver(q0, q1, q2) {
+                    flips = flips.plus(1);
+                }
+            }
+            if flips == 0 && ring_simple(&tuv, &ring) {
+                let s = piece_stretch(&lt, &pos, &tuv);
+                if s < best {
+                    best = s;
+                    discard(uvs);
+                    uvs = tuv;
+                    got = true;
+                } else {
+                    discard(tuv);
+                }
+            } else {
+                discard(tuv);
+            }
+        }
+        // A map that stretches the surface too much is cut further, not kept.
+        if got && best <= rl(8.0) {
+            // The piece's UVs out, corner by corner.
+            for f in 0..nf {
+                let t = (*tri0.at(f)) as usize;
+                let (i0, i1, i2) = ((*lt.at(f))[0] as usize, (*lt.at(f))[1] as usize, (*lt.at(f))[2] as usize);
+                let qs = [(*uvs.at(i0)), (*uvs.at(i1)), (*uvs.at(i2))];
+                let mut k = 0;
+                while k < 3 {
+                    let p = qs[k];
+                    (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x, p.y, rl(1.0));
+                    k += 1;
+                }
+            }
+            // Turn the piece to its tightest box: the packing pays for the box.
+            let mut best_a = rl(0.0);
+            let mut best_box = box_area_at(corner_uv, &tri0, nf, rl(0.0));
+            let mut ang = rl(0.3926991);
+            let mut ai = 1;
+            while ai < 16 {
+                let area = box_area_at(corner_uv, &tri0, nf, ang);
+                if area < best_box {
+                    best_box = area;
+                    best_a = ang;
+                }
+                ang += rl(0.3926991);
+                ai += 1;
+            }
+            let mut step = rl(0.3926991);
+            let mut rr = 0;
+            while rr < 4 {
+                step = step * rl(0.5);
+                let lo = best_a - step;
+                let hi = best_a + step;
+                let al = box_area_at(corner_uv, &tri0, nf, lo);
+                let ah = box_area_at(corner_uv, &tri0, nf, hi);
+                if al < best_box && al <= ah {
+                    best_box = al;
+                    best_a = lo;
+                } else if ah < best_box {
+                    best_box = ah;
+                    best_a = hi;
+                }
+                rr += 1;
+            }
+            if best_a != rl(0.0) {
+                let ca = best_a.cos();
+                let sa = best_a.sin();
+                for f in 0..nf {
+                    let t = (*tri0.at(f)) as usize;
+                    let mut k = 0;
+                    while k < 3 {
+                        let p = (*corner_uv.at(t.times(3).plus(k)));
+                        (*corner_uv.at_mut(t.times(3).plus(k))) = v3(p.x * ca - p.y * sa, p.x * sa + p.y * ca, rl(1.0));
+                        k += 1;
+                    }
+                }
+            }
+            let mm = piece_box(&tri0, corner_uv, nf);
+            bbox[0] = mm[0];
+            bbox[1] = mm[1];
+            bbox[2] = mm[2] - mm[0];
+            bbox[3] = mm[3] - mm[1];
+            bbox[4] = mm[4];
+            return Ok(0);
+        }
+        discard(uvs);
+        return Ok(2);
+    }
+    if nloops == 0 {
+        // Closed: slit it along a path to the farthest vertex.
+        let a = (*lt.at(0))[0];
+        let none: Vec<bool> = Vec::new();
+        let (dist, prev) = bfs(&lt, &tri0, seam, &adj, a, &none, NONE, &none);
+        let mut b = a;
+        let mut far = 0u32;
+        for v in 0..nloc {
+            if (*dist.at(v)) != NONE && (*dist.at(v)) > far {
+                far = (*dist.at(v));
+                b = v.u32_in();
+            }
+        }
+        if let Some(p1) = path_from(&lt, &prev, a, b) {
+            for h in &p1 {
+                mark(seam, twin, &tri0, *h, true);
+            }
+        }
+        return Ok(1);
+    }
+    // Which vertices are on the border: a cut may end there, not pass through.
+    let mut boundary: Vec<bool> = filled(nloc, false);
+    for h in 0..nf.times(3) {
+        if *seam.at((*tri0.at(h / 3)) as usize * 3 + h % 3) {
+            (*boundary.at_mut((*lt.at(h / 3))[h % 3] as usize)) = true;
+            (*boundary.at_mut((*lt.at(h / 3))[(h % 3 + 1) % 3] as usize)) = true;
+        }
+    }
+    if nloops > 1 {
+        // More than one border: join two of them with one arc.
+        let l0 = ring_verts(&tri0, seam, twin, loop_of, 0, &fan, loc_of);
+        let l1 = ring_verts(&tri0, seam, twin, loop_of, 1, &fan, loc_of);
+        if !l0.is_empty() && !l1.is_empty() {
+            let mut w = (*l1.at(0));
+            let mut wd = rl(1e300);
+            for cand in &l1 {
+                let dd = (*pos.at(*cand as usize)).sub(*pos.at((*l0.at(0)) as usize)).len();
+                if *cand != (*l0.at(0)) && dd < wd {
+                    wd = dd;
+                    w = *cand;
+                }
+            }
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &boundary, w, &boundary);
+            let p = path_from(&lt, &pv, (*l0.at(0)), w);
+            if let Some(p) = p {
+                for h in &p {
+                    mark(seam, twin, &tri0, *h, true);
+                }
+                return Ok(1);
+            }
+            // A thin piece can have no vertex between the borders: cross anyway.
+            let empty: Vec<bool> = Vec::new();
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, (*l0.at(0)), &empty, w, &empty);
+            let p = path_from(&lt, &pv, (*l0.at(0)), w);
+            if let Some(p) = p {
+                for h in &p {
+                    mark(seam, twin, &tri0, *h, true);
+                }
+                return Ok(1);
+            }
+        }
+        return Ok(2);
+    }
+    // One border and a handle left: cut from the border through the deepest
+    // point and back, which crosses the handle rather than hugging the border.
+    let (dist, prev) = bfs(&lt, &tri0, seam, &adj, NONE, &boundary, NONE, &boundary);
+    let mut b = NONE;
+    let mut far = 0u32;
+    for v in 0..nloc {
+        if (*dist.at(v)) != NONE && (*dist.at(v)) > far {
+            far = (*dist.at(v));
+            b = v.u32_in();
+        }
+    }
+    if b == NONE {
+        return Ok(2);
+    }
+    let mut a = b;
+    let mut steps = 0;
+    while (*prev.at(a as usize)) != NONE && steps <= nloc {
+        steps = steps.plus(1);
+        let h = (*prev.at(a as usize)) as usize;
+        let (x, y) = ((*lt.at(h / 3))[h % 3], (*lt.at(h / 3))[(h % 3 + 1) % 3]);
+        a = if y == a { x } else { y };
+    }
+    let (_, pv) = bfs(&lt, &tri0, seam, &adj, a, &boundary, b, &boundary);
+    let p1 = path_from(&lt, &pv, a, b);
+    if let Some(p1) = p1 {
+        let mut blocked: Vec<bool> = filled(nloc, false);
+        for h in &p1 {
+            let h = *h as usize;
+            let (x, y) = ((*lt.at(h / 3))[h % 3], (*lt.at(h / 3))[(h % 3 + 1) % 3]);
+            if x != a {
+                (*blocked.at_mut(x as usize)) = true;
+            }
+            if y != b {
+                (*blocked.at_mut(y as usize)) = true;
+            }
+        }
+        let (dist2, pv2) = bfs(&lt, &tri0, seam, &adj, b, &blocked, NONE, &blocked);
+        let mut a2 = NONE;
+        let mut best = NONE;
+        for v in 0..nloc {
+            if (*boundary.at(v)) && (v.u32_in()) != a && !(*blocked.at(v)) && (*dist2.at(v)) != NONE && (*dist2.at(v)) < best {
+                best = (*dist2.at(v));
+                a2 = v.u32_in();
+            }
+        }
+        let p2 = if a2 == NONE { None } else { path_from(&lt, &pv2, b, a2) };
+        for h in &p1 {
+            mark(seam, twin, &tri0, *h, true);
+        }
+        if let Some(p2) = p2 {
+            for h in &p2 {
+                mark(seam, twin, &tri0, *h, true);
+            }
+        }
+        return Ok(1);
+    }
+    Ok(2)
+}
+
+/// The piece's triangles grouped by what still joins them into one surface.
+#[inline(never)]
+fn components(piece: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>) -> Vec<Vec<u32>> {
+    let n = piece.len();
+    let mut maxid = 0usize;
+    for t in piece {
+        if *t as usize > maxid {
+            maxid = *t as usize;
+        }
+    }
+    let mut p: Vec<usize> = iota(n);
+    let mut spot: Vec<usize> = filled(maxid.plus(1), 0);
+    for f in 0..n {
+        (*spot.at_mut(*piece.at(f) as usize)) = f;
+    }
+    for f in 0..n {
+        let t = (*piece.at(f)) as usize;
+        let mut k = 0;
+        while k < 3 {
+            let h = t.times(3).plus(k);
+            if !*seam.at(h) && (*twin.at(h)) != NONE {
+                let tw = (*twin.at(h)) as usize;
+                join(&mut p, f, (*spot.at(tw / 3)));
+            }
+            k += 1;
+        }
+    }
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut at: Vec<u32> = filled(n, NONE);
+    for f in 0..n {
+        let r = root(&mut p, f);
+        if (*at.at(r)) == NONE {
+            (*at.at_mut(r)) = groups.len().u32_in();
+            groups.put(Vec::new());
+        }
+        let g = (*at.at(r)) as usize;
+        groups.at_mut(g).put(*piece.at(f));
+    }
+    groups
+}
+
+/// Cuts a piece along a path between two far border vertices, so that the
+/// pieces after it are smaller and their maps have less room to fold.
+#[inline(never)]
+fn split_in_half(piece: &Vec<u32>, ts: &Vec<[u32; 3]>, vs: &Vec<V3>, seam: &mut Vec<bool>, twin: &Vec<u32>, loop_of: &mut Vec<u32>, loc_of: &mut Vec<u32>) -> bool {
+    let nf = piece.len();
+    let mut lt: Vec<[u32; 3]> = room(nf);
+    let mut tri0: Vec<u32> = room(nf);
+    for f in 0..nf {
+        let t = (*piece.at(f));
+        tri0.put(t);
+        (*loc_of.at_mut(t as usize)) = f.u32_in();
+    }
+    // Corner fans, as in island_step: a cut vertex is one piece vertex per side.
+    let mut cp: Vec<usize> = iota(nf.times(3));
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            if !(*seam.at((*tri0.at(f)) as usize * 3 + k)) {
+                let tw = (*twin.at((*tri0.at(f)) as usize * 3 + k));
+                let g = (*loc_of.at(tw as usize / 3)) as usize * 3 + (tw as usize % 3 + 1) % 3;
+                join(&mut cp, h, g);
+            }
+            k = k.plus(1);
+        }
+    }
+    let mut fan: Vec<u32> = filled(nf.times(3), NONE);
+    let mut nloc = 0usize;
+    for h in 0..nf.times(3) {
+        let r = root(&mut cp, h);
+        if (*fan.at(r)) == NONE {
+            (*fan.at_mut(r)) = nloc.u32_in();
+            nloc = nloc.plus(1);
+        }
+        (*fan.at_mut(h)) = (*fan.at(r));
+    }
+    discard(cp);
+    for f in 0..nf {
+        let mut lc = [NONE; 3];
+        let mut k = 0;
+        while k < 3 {
+            lc[k] = (*fan.at(f.times(3).plus(k)));
+            k = k.plus(1);
+        }
+        lt.put(lc);
+    }
+    let nloops = match border(&tri0, seam, twin, loop_of) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    if nloops == 0 {
+        return false;
+    }
+    let ring = ring_verts(&tri0, seam, twin, loop_of, 0, &fan, loc_of);
+    let n = ring.len();
+    if n < 4 {
+        return false;
+    }
+    let mut boundary: Vec<bool> = filled(nloc, false);
+    for v in &ring {
+        (*boundary.at_mut(*v as usize)) = true;
+    }
+    let mut adj: Vec<Vec<u32>> = lists(nloc);
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            adj.at_mut((*lt.at(f))[k] as usize).put((f.times(3).plus(k)).u32_in());
+            k += 1;
+        }
+    }
+    let mut cut = false;
+    let mut a_i = 0;
+    let fracs = [2usize, 3, 4, 6];
+    while a_i < 4 && !cut {
+        let i = n / fracs[a_i];
+        let j = n.times(fracs[a_i].minus(1)) / fracs[a_i];
+        let u = (*ring.at(i));
+        let w = (*ring.at(j));
+        if u != w {
+            let (_, pv) = bfs(&lt, &tri0, seam, &adj, u, &boundary, w, &boundary);
+            let p = path_from(&lt, &pv, u, w);
+            if let Some(p) = p {
+                for h in &p {
+                    mark(seam, twin, &tri0, *h, true);
+                }
+                cut = true;
+            }
+        }
+        a_i += 1;
+    }
+    cut
+}
+
+/// The least squares conformal map of the piece, pinned at vertices
+/// `ring[i0]` and `ring[i1]`: a (u, v) for each vertex, and how many
+/// triangles it turns over.
+#[inline(never)]
+fn lscm(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, i0: usize, i1: usize) -> Result<(Vec<V3>, u32), String> {
+    let n = pos.len();
+    let nf = lt.len();
+    if ring.len() < 3 || n < 3 {
+        return Err(st("unwrap: a piece has no border to pin"));
+    }
+    let p0 = (*ring.at(i0)) as usize;
+    let p1 = (*ring.at(i1)) as usize;
+    let d = (*pos.at(p1)).sub(*pos.at(p0)).len();
+    if p1 == p0 || !(d > rl(0.0)) {
+        return Err(st("unwrap: a piece is too small to lay flat"));
+    }
+    // Each triangle's corners in its own plane: (x1, x2, y2, area).
+    let mut geo: Vec<[Real; 4]> = room(nf);
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let a = (*pos.at(c[0] as usize));
+        let e1 = (*pos.at(c[1] as usize)).sub(a);
+        let e2 = (*pos.at(c[2] as usize)).sub(a);
+        let x1 = e1.len();
+        let x2 = e2.dot(e1) / x1;
+        let y2 = (e2.len2() - x2 * x2).sqrt();
+        if !(x1 > rl(0.0)) || !(y2 > rl(0.0)) {
+            return Err(st("unwrap: a triangle has no area"));
+        }
+        geo.put([x1, x2, y2, x1 * y2 * 0.5]);
+    }
+    // Free unknowns: u and v of every vertex but the two pins.
+    let mut var: Vec<u32> = Vec::new();
+    for v in 0..n {
+        if v != p0 && v != p1 {
+            var.put(v.times(2).u32_in());
+            var.put(v.times(2).plus(1).u32_in());
+        }
+    }
+    let mut pin: Vec<Real> = filled(n.times(2), rl(0.0));
+    (*pin.at_mut(p1.times(2))) = d;
+    // Conjugate gradients on A = M' M, with the pins kept in b.
+    let mut b = a_full(&pin, lt, &geo, &var);
+    for v in &mut b {
+        *v = *v * rl(-1.0);
+    }
+    let bb = dotv(&b, &b);
+    if !(bb > rl(0.0)) {
+        return Err(st("unwrap: a piece is too small to lay flat"));
+    }
+    let mut x: Vec<Real> = filled(var.len(), rl(0.0));
+    let mut r: Vec<Real> = b.clone();
+    let mut p: Vec<Real> = b.clone();
+    let mut rs = bb;
+    let mut it = 0;
+    let mut go = true;
+    while it < 4000 && rs > bb * 1e-20 && go {
+        let ap = apply_a(&p, lt, &geo, &var, n);
+        let pap = dotv(&p, &ap);
+        if pap > rl(0.0) {
+            let alpha = rs / pap;
+            for j in 0..x.len() {
+                (*x.at_mut(j)) += alpha * (*p.at(j));
+                (*r.at_mut(j)) -= alpha * (*ap.at(j));
+            }
+            let rs2 = dotv(&r, &r);
+            let beta = rs2 / rs;
+            for j in 0..p.len() {
+                let rj = (*r.at(j));
+                (*p.at_mut(j)) = rj + beta * (*p.at(j));
+            }
+            rs = rs2;
+            it += 1;
+        } else {
+            go = false;
+        }
+    }
+    // Back to u, v of every vertex, with the pins.
+    let mut full: Vec<Real> = pin.clone();
+    for j in 0..x.len() {
+        (*full.at_mut((*var.at(j)) as usize)) = (*x.at(j));
+    }
+    let mut uvs: Vec<V3> = room(n);
+    for v in 0..n {
+        uvs.put(v3((*full.at(v.times(2))), (*full.at(v.times(2).plus(1))), rl(0.0)));
+    }
+    // A map mirrored as a whole folds every triangle: turn it face up first.
+    let mut sarea = rl(0.0);
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+        sarea += (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+    }
+    let mut m = 0;
+    if sarea < rl(0.0) {
+        while m < n {
+            let q = (*uvs.at(m));
+            (*uvs.at_mut(m)) = v3(-q.x, q.y, rl(0.0));
+            m = m.plus(1);
+        }
+    }
+    // No triangle may fold: a fold is a mirrored piece of the map.
+    let mut flips = 0u32;
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+        if sliver(q0, q1, q2) {
+            flips = flips.plus(1);
+        }
+    }
+    Ok((uvs, flips))
+}
+
+/// A x for the free unknowns, x held as the full (u, v) of every vertex.
+#[inline(never)]
+fn apply_a(x: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, var: &Vec<u32>, n: usize) -> Vec<Real> {
+    let n2 = n.times(2);
+    let mut full: Vec<Real> = filled(n2, rl(0.0));
+    for j in 0..x.len() {
+        let i = (*var.at(j)) as usize;
+        if i < n2 {
+            (*full.at_mut(i)) = (*x.at(j));
+        }
+    }
+    let mut r = a_full(&full, lt, geo, var);
+    discard(full);
+    // A whisper of the identity keeps the system solvable on needle triangles.
+    for j in 0..x.len() {
+        (*r.at_mut(j)) += rl(1e-9) * (*x.at(j));
+    }
+    r
+}
+
+/// M' M times the full (u, v), kept to the free unknowns.
+#[inline(never)]
+fn a_full(full: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, var: &Vec<u32>) -> Vec<Real> {
+    let z = m_apply(full, lt, geo);
+    let mt = mt_apply(&z, lt, geo, full.len() / 2);
+    discard(z);
+    let mut out: Vec<Real> = room(var.len());
+    for j in var {
+        out.put((*mt.at(*j as usize)));
+    }
+    out
+}
+
+/// One conformal energy row pair for each triangle, from the full (u, v).
+#[inline(never)]
+fn m_apply(u: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>) -> Vec<Real> {
+    let nf = lt.len();
+    let mut out: Vec<Real> = filled(nf.times(2), rl(0.0));
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let g = *geo.at(t);
+        let xs = [rl(0.0), g[0], g[1]];
+        let ys = [rl(0.0), rl(0.0), g[2]];
+        let s = rl(1.0) / (g[3] * 2.0).sqrt();
+        let mut k = 0;
+        while k < 3 {
+            let v = c[k] as usize;
+            let ex = xs[(k + 2) % 3] - xs[(k + 1) % 3];
+            let ey = ys[(k + 2) % 3] - ys[(k + 1) % 3];
+            let (uu, vv) = (*u.at(v.times(2)), *u.at(v.times(2).plus(1)));
+            (*out.at_mut(t.times(2))) += s * (ey * uu * rl(-1.0) - ex * vv);
+            (*out.at_mut(t.times(2).plus(1))) += s * (ex * uu - ey * vv);
+            k += 1;
+        }
+    }
+    out
+}
+
+/// M' z: back from the rows to the full (u, v) of every vertex.
+#[inline(never)]
+fn mt_apply(z: &Vec<Real>, lt: &Vec<[u32; 3]>, geo: &Vec<[Real; 4]>, n: usize) -> Vec<Real> {
+    let nf = lt.len();
+    let mut out: Vec<Real> = filled(n.times(2), rl(0.0));
+    for t in 0..nf {
+        let c = *lt.at(t);
+        let g = *geo.at(t);
+        let xs = [rl(0.0), g[0], g[1]];
+        let ys = [rl(0.0), rl(0.0), g[2]];
+        let s = rl(1.0) / (g[3] * 2.0).sqrt();
+        let (z0, z1) = (*z.at(t.times(2)), *z.at(t.times(2).plus(1)));
+        let mut k = 0;
+        while k < 3 {
+            let v = c[k] as usize;
+            let ex = xs[(k + 2) % 3] - xs[(k + 1) % 3];
+            let ey = ys[(k + 2) % 3] - ys[(k + 1) % 3];
+            (*out.at_mut(v.times(2))) += s * (ex * z1 - ey * z0);
+            (*out.at_mut(v.times(2).plus(1))) += s * (ey * z1 * rl(-1.0) - ex * z0);
+            k += 1;
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn dotv(a: &Vec<Real>, b: &Vec<Real>) -> Real {
+    let mut s = rl(0.0);
+    for i in 0..a.len() {
+        s += (*a.at(i)) * (*b.at(i));
+    }
+    s
+}
+
+/// Whether a UV triangle is too thin to keep: its area is not a millionth of
+/// its longest edge squared, which no conformal map of a sane triangle is, and
+/// which a collapsed one is. It also keeps the area above what f32 export can
+/// still tell from zero.
+#[inline(never)]
+fn sliver(q0: V3, q1: V3, q2: V3) -> bool {
+    let a2 = (q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y);
+    let e2 = fmax(fmax(q1.sub(q0).len2(), q2.sub(q1).len2()), q0.sub(q2).len2());
+    !(a2 > e2 * rl(1e-6))
+}
+
+/// The area of the piece's box when its UVs are turned by `ang`.
+#[inline(never)]
+fn box_area_at(corner_uv: &Vec<V3>, tri0: &Vec<u32>, nf: usize, ang: Real) -> Real {
+    let ca = ang.cos();
+    let sa = ang.sin();
+    let mut x0 = rl(1e300);
+    let mut y0 = rl(1e300);
+    let mut x1 = rl(-1e300);
+    let mut y1 = rl(-1e300);
+    for f in 0..nf {
+        let t = (*tri0.at(f)) as usize;
+        let mut k = 0;
+        while k < 3 {
+            let p = (*corner_uv.at(t.times(3).plus(k)));
+            let qx = p.x * ca - p.y * sa;
+            let qy = p.x * sa + p.y * ca;
+            x0 = fmin(x0, qx);
+            y0 = fmin(y0, qy);
+            x1 = fmax(x1, qx);
+            y1 = fmax(y1, qy);
+            k += 1;
+        }
+    }
+    (x1 - x0) * (y1 - y0)
+}
+
+/// The box of the piece's UVs [min x, min y, max x, max y] and its signed
+/// area, corner by corner.
+#[inline(never)]
+fn piece_box(tri0: &Vec<u32>, corner_uv: &Vec<V3>, nf: usize) -> [Real; 5] {
+    let mut mm = [rl(1e300), rl(1e300), rl(-1e300), rl(-1e300), rl(0.0)];
+    for f in 0..nf {
+        let t = (*tri0.at(f)) as usize;
+        let (q0, q1, q2) = ((*corner_uv.at(t.times(3))), (*corner_uv.at(t.times(3).plus(1))), (*corner_uv.at(t.times(3).plus(2))));
+        mm[4] += ((q1.x - q0.x) * (q2.y - q0.y) - (q2.x - q0.x) * (q1.y - q0.y)) * 0.5;
+        let qs = [q0, q1, q2];
+        let mut k = 0;
+        while k < 3 {
+            let p = qs[k];
+            mm[0] = fmin(mm[0], p.x);
+            mm[1] = fmin(mm[1], p.y);
+            mm[2] = fmax(mm[2], p.x);
+            mm[3] = fmax(mm[3], p.y);
+            k += 1;
+        }
+    }
+    mm
+}
+
+/// The worst shear on the piece: the largest ratio of the biggest to the
+/// smallest scale of the map on one triangle. 1 is conformal.
+#[inline(never)]
+fn piece_stretch(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, uvs: &Vec<V3>) -> Real {
+    let mut worst = rl(1.0);
+    for t in 0..lt.len() {
+        let c = *lt.at(t);
+        let (p0, p1, p2) = ((*pos.at(c[0] as usize)), (*pos.at(c[1] as usize)), (*pos.at(c[2] as usize)));
+        let e1 = p1.sub(p0);
+        let x1 = e1.len();
+        if x1 > rl(0.0) {
+            let e2 = p2.sub(p0);
+            let x2 = e2.dot(e1) / x1;
+            let y2 = (fmax(e2.len2() - x2 * x2, rl(0.0))).sqrt();
+            if y2 > rl(0.0) {
+                let (q0, q1, q2) = ((*uvs.at(c[0] as usize)), (*uvs.at(c[1] as usize)), (*uvs.at(c[2] as usize)));
+                let (u1x, u1y, u2x, u2y) = (q1.x - q0.x, q1.y - q0.y, q2.x - q0.x, q2.y - q0.y);
+                // The Jacobian of 3D -> UV in the triangle's plane, as singular values.
+                let m00 = u1x / x1;
+                let m10 = u1y / x1;
+                let m01 = (u2x - m00 * x2) / y2;
+                let m11 = (u2y - m10 * x2) / y2;
+                let a = m00 * m00 + m10 * m10;
+                let b = m00 * m01 + m10 * m11;
+                let cc = m01 * m01 + m11 * m11;
+                let tr = a + cc;
+                let dt = a * cc - b * b;
+                let disc = fmax(tr * tr / rl(4.0) - dt, rl(0.0));
+                let hi = (tr / rl(2.0) + disc.sqrt()).sqrt();
+                let lo = (fmax(tr / rl(2.0) - disc.sqrt(), rl(1e-18))).sqrt();
+                worst = fmax(worst, hi / lo);
+            }
+        }
+    }
+    worst
+}
+
+/// Which side of the line pq the point r falls on: positive one way, negative
+/// the other, zero on it.
+#[inline(never)]
+fn side(p: V3, q: V3, r: V3) -> Real {
+    (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+}
+
+/// Whether r is on the segment pq.
+#[inline(never)]
+fn on_seg(p: V3, q: V3, r: V3) -> bool {
+    side(p, q, r) == rl(0.0) && r.x >= fmin(p.x, q.x) && r.x <= fmax(p.x, q.x) && r.y >= fmin(p.y, q.y) && r.y <= fmax(p.y, q.y)
+}
+
+/// Whether p and q are of opposite signs, neither zero.
+#[inline(never)]
+fn across(p: Real, q: Real) -> bool {
+    (p > rl(0.0) && q < rl(0.0)) || (p < rl(0.0) && q > rl(0.0))
+}
+
+/// Whether the segments ab and cd meet anywhere: crossing, touching, or along
+/// each other.
+#[inline(never)]
+fn seg_meet(a: V3, b: V3, c: V3, d: V3) -> bool {
+    let (o1, o2) = (side(a, b, c), side(a, b, d));
+    let (o3, o4) = (side(c, d, a), side(c, d, b));
+    if across(o1, o2) && across(o3, o4) {
+        return true;
+    }
+    on_seg(a, b, c) || on_seg(a, b, d) || on_seg(c, d, a) || on_seg(c, d, b)
+}
+
+/// Whether the border ring, as `uvs` maps it, is a simple closed polygon: no
+/// edge of no length, and no two edges meeting but where the walk joins them.
+/// It is a necessary part of a map that does not fold onto itself, which the
+/// triangles alone do not show: a collapsed map keeps their shapes and only
+/// pinches the border. Long rings are taken as they are, the check being
+/// quadratic.
+#[inline(never)]
+fn ring_simple(uvs: &Vec<V3>, ring: &Vec<u32>) -> bool {
+    let m = ring.len();
+    if m < 3 {
+        return false;
+    }
+    if m > 512 {
+        return true;
+    }
+    for i in 0..m {
+        let a = (*uvs.at((*ring.at(i)) as usize));
+        let b = (*uvs.at((*ring.at((i + 1) % m)) as usize));
+        if !(a.sub(b).len2() > rl(0.0)) {
+            return false;
+        }
+        let mut j = i + 2;
+        while j < m {
+            // The edges 0 and m - 1 meet at the walk's join.
+            if !(i == 0 && j == m - 1) {
+                let c = (*uvs.at((*ring.at(j)) as usize));
+                let d = (*uvs.at((*ring.at((j + 1) % m)) as usize));
+                if seg_meet(a, b, c, d) {
+                    return false;
+                }
+            }
+            j += 1;
+        }
+    }
+    true
+}
+
+/// The area of triangle `t`.
+#[inline(never)]
+fn tri_area(vs: &Vec<V3>, ts: &Vec<[u32; 3]>, t: usize) -> Real {
+    let c = *ts.at(t);
+    (*vs.at(c[1] as usize)).sub(*vs.at(c[0] as usize)).cross((*vs.at(c[2] as usize)).sub(*vs.at(c[0] as usize))).len() * 0.5
+}
+
+/// A map of the disk that cannot fold: the border on a circle, the inside
+/// harmonic with mean value weights (Tutte, Floater).
+#[inline(never)]
+fn tutte(lt: &Vec<[u32; 3]>, pos: &Vec<V3>, ring: &Vec<u32>, seam: &Vec<bool>, twin: &Vec<u32>, tri0: &Vec<u32>, loc_of: &Vec<u32>) -> Vec<V3> {
+    let n = pos.len();
+    let nf = lt.len();
+    let m = ring.len();
+    let mut uv: Vec<V3> = filled(n, V3::zero());
+    let mut placed: Vec<bool> = filled(n, false);
+    let mut total = rl(0.0);
+    for i in 0..m {
+        let a = (*ring.at(i)) as usize;
+        let b = (*ring.at((i + 1) % m)) as usize;
+        total += (*pos.at(a)).sub(*pos.at(b)).len();
+    }
+    total = fmax(total, rl(1e-30));
+    // The border on the circle, by its length.
+    let mut acc = rl(0.0);
+    for i in 0..m {
+        let v = (*ring.at(i)) as usize;
+        if !(*placed.at(v)) {
+            (*placed.at_mut(v)) = true;
+            let t = acc / total * 2.0 * PI;
+            (*uv.at_mut(v)) = v3(t.cos(), t.sin(), rl(0.0));
+        }
+        let b = (*ring.at((i + 1) % m)) as usize;
+        acc += (*pos.at(v)).sub(*pos.at(b)).len();
+    }
+    // tan(theta / 2) at the vertex each half-edge starts from.
+    let mut ta: Vec<Real> = filled(nf.times(3), rl(0.0));
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let i = (*lt.at(f))[k] as usize;
+            let a = (*pos.at((*lt.at(f))[(k + 1) % 3] as usize)).sub(*pos.at(i));
+            let c = (*pos.at((*lt.at(f))[(k + 2) % 3] as usize)).sub(*pos.at(i));
+            let la = a.len();
+            let lc = c.len();
+            let cr = a.cross(c).len();
+            (*ta.at_mut(f.times(3).plus(k))) = cr / fmax(la * lc + a.dot(c), rl(1e-30));
+            k += 1;
+        }
+    }
+    // Mean value weights of each one-ring, only within the piece.
+    let mut nbr: Vec<Vec<u32>> = lists(n);
+    let mut wts: Vec<Vec<Real>> = Vec::new();
+    for _ in 0..n {
+        wts.put(Vec::new());
+    }
+    for f in 0..nf {
+        let mut k = 0;
+        while k < 3 {
+            let h = f.times(3).plus(k);
+            let g = (*tri0.at(f)) as usize * 3 + k;
+            let i = (*lt.at(f))[k] as usize;
+            let j = (*lt.at(f))[(k + 1) % 3] as usize;
+            let tw = (*twin.at(g));
+            let mut w = (*ta.at(h));
+            if tw != NONE && !*seam.at(g) {
+                let l2 = (*loc_of.at(tw as usize / 3)) as usize * 3 + (tw as usize % 3 + 1) % 3;
+                w += (*ta.at(l2));
+            }
+            w /= fmax((*pos.at(i)).sub(*pos.at(j)).len(), rl(1e-30));
+            nbr.at_mut(i).put(j.u32_in());
+            wts.at_mut(i).put(w);
+            k += 1;
+        }
+    }
+    discard(ta);
+    let mut interior: Vec<u32> = Vec::new();
+    for v in 0..n {
+        if !(*placed.at(v)) {
+            interior.put(v.u32_in());
+        }
+    }
+    let ni = interior.len();
+    let mut idx: Vec<u32> = filled(n, NONE);
+    for i in 0..ni {
+        (*idx.at_mut((*interior.at(i)) as usize)) = i.u32_in();
+    }
+    let mut diag: Vec<Real> = filled(ni, rl(0.0));
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        for w in wts.at(v) {
+            (*diag.at_mut(i)) += *w;
+        }
+    }
+    let cu = harmonic(&nbr, &wts, &idx, &diag, &interior, &uv, 0);
+    let cv = harmonic(&nbr, &wts, &idx, &diag, &interior, &uv, 1);
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        let (a, b) = ((*cu.at(i)), (*cv.at(i)));
+        (*uv.at_mut(v)) = v3(a, b, rl(0.0));
+    }
+    uv
+}
+
+/// The inside values of coordinate `kk` (0: u, 1: v) by conjugate gradients
+/// on the weighted Laplacian, the border's values moved to the right side.
+#[inline(never)]
+fn harmonic(nbr: &Vec<Vec<u32>>, wts: &Vec<Vec<Real>>, idx: &Vec<u32>, diag: &Vec<Real>, interior: &Vec<u32>, uv: &Vec<V3>, kk: usize) -> Vec<Real> {
+    let ni = interior.len();
+    let mut b: Vec<Real> = filled(ni, rl(0.0));
+    for i in 0..ni {
+        let v = (*interior.at(i)) as usize;
+        let ns = nbr.at(v);
+        let ws = wts.at(v);
+        let mut j = 0;
+        while j < ns.len() {
+            let t = (*ns.at(j)) as usize;
+            if (*idx.at(t)) == NONE {
+                let q = (*uv.at(t));
+                (*b.at_mut(i)) += (*ws.at(j)) * (if kk == 0 { q.x } else { q.y });
+            }
+            j += 1;
+        }
+    }
+    let mut x: Vec<Real> = filled(ni, rl(0.0));
+    let mut r: Vec<Real> = b.clone();
+    let mut p: Vec<Real> = b.clone();
+    let mut rs = dotv(&r, &r);
+    let bb = fmax(rs, rl(1e-300));
+    let mut it = 0;
+    let mut go = true;
+    while it < 4000 && rs > bb * 1e-20 && go {
+        let mut ap: Vec<Real> = filled(ni, rl(0.0));
+        for i in 0..ni {
+            let v = (*interior.at(i)) as usize;
+            let ns = nbr.at(v);
+            let ws = wts.at(v);
+            let mut sum = (*diag.at(i)) * (*p.at(i));
+            let mut j = 0;
+            while j < ns.len() {
+                let ti = (*idx.at((*ns.at(j)) as usize));
+                if ti != NONE {
+                    sum -= (*ws.at(j)) * (*p.at(ti as usize));
+                }
+                j += 1;
+            }
+            (*ap.at_mut(i)) = sum;
+        }
+        let pap = dotv(&p, &ap);
+        if pap > rl(0.0) {
+            let alpha = rs / pap;
+            for j in 0..ni {
+                (*x.at_mut(j)) += alpha * (*p.at(j));
+                (*r.at_mut(j)) -= alpha * (*ap.at(j));
+            }
+            let rs2 = dotv(&r, &r);
+            let beta = rs2 / rs;
+            for j in 0..ni {
+                let rj = (*r.at(j));
+                (*p.at_mut(j)) = rj + beta * (*p.at(j));
+            }
+            rs = rs2;
+            it += 1;
+        } else {
+            go = false;
+        }
+    }
+    x
+}
+
+/// Places the boxes in a square-ish bin by the skyline heuristic - several
+/// widths, two orders, each box allowed a quarter turn - and gives where each
+/// goes and the scale that fits them all in the unit square.
+#[inline(never)]
+fn pack(boxes: &Vec<[Real; 5]>, margin: Real) -> (Vec<V3>, Real) {
+    let n = boxes.len();
+    if n == 0 {
+        return (Vec::new(), rl(1.0));
+    }
+    let mut total = rl(0.0);
+    for b in boxes {
+        total += (b[2] + margin) * (b[3] + margin);
+    }
+    let base = fmax(total.sqrt(), rl(1e-30));
+    // The margin is a gap of the final picture: the first layout says how the
+    // packing units turn into it, the second uses that.
+    let (_, e1) = pack_all(boxes, margin, base);
+    let (off, e2) = pack_all(boxes, margin * e1, base);
+    (off, rl(1.0) / fmax(e2, rl(1e-30)))
+}
+
+/// The best skyline packing over a sweep of widths and two orders.
+#[inline(never)]
+fn pack_all(boxes: &Vec<[Real; 5]>, pad: Real, base: Real) -> (Vec<V3>, Real) {
+    let n = boxes.len();
+    let mut kh: Vec<u64> = room(n);
+    let mut km: Vec<u64> = room(n);
+    for b in boxes {
+        kh.put(fkey(b[3]));
+        km.put(fkey(fmax(b[2], b[3])));
+    }
+    let ordh = sort_order(&kh);
+    let ordm = sort_order(&km);
+    discard(kh);
+    discard(km);
+    let mut best: Vec<V3> = filled(n, V3::zero());
+    let mut best_e = rl(1e300);
+    let mut width = base * rl(0.5);
+    let mut k = 0;
+    while k < 13 {
+        let mut which = 0;
+        while which < 2 {
+            let ord = if which == 0 { &ordh } else { &ordm };
+            let mut sky: Vec<[Real; 3]> = Vec::new();
+            sky.put([rl(0.0), rl(0.0), width]);
+            let mut off: Vec<V3> = filled(n, V3::zero());
+            let mut ext = rl(0.0);
+            let mut ok = true;
+            let mut i = ord.len();
+            while i > 0 {
+                i -= 1;
+                let s = (*ord.at(i));
+                let b = (*boxes.at(s));
+                let f0 = sky_fit_one(&sky, b[2] + pad);
+                let f1 = sky_fit_one(&sky, b[3] + pad);
+                let mut x = f0[0];
+                let mut y = f0[1];
+                let mut pw = b[2] + pad;
+                let mut ph = b[3] + pad;
+                let mut rot = rl(0.0);
+                // The turned box wins if its top is lower, or as low and left.
+                if f1[1] + b[2] < y + b[3] || (f1[1] + b[2] == y + b[3] && f1[0] < x) {
+                    x = f1[0];
+                    y = f1[1];
+                    pw = b[3] + pad;
+                    ph = b[2] + pad;
+                    rot = rl(1.0);
+                }
+                if y > rl(1e299) {
+                    ok = false;
+                    i = 0;
+                } else {
+                    sky_put(&mut sky, x, y + ph, pw);
+                    (*off.at_mut(s)) = v3(x, y, rot);
+                    ext = fmax(ext, fmax(x + pw, y + ph));
+                }
+            }
+            discard(sky);
+            if ok {
+                let e = ext - pad;
+                if e < best_e {
+                    best_e = e;
+                    best = off;
+                } else {
+                    discard(off);
+                }
+            } else {
+                discard(off);
+            }
+            which += 1;
+        }
+        width = width * rl(1.25);
+        k += 1;
+    }
+    (best, best_e)
+}
+
+/// The lowest and then leftmost spot on the skyline for a box `w` wide:
+/// its x and its floor, or 1e300 when no run of segments is wide enough.
+#[inline(never)]
+fn sky_fit_one(sky: &Vec<[Real; 3]>, w: Real) -> [Real; 2] {
+    let mut best = [rl(1e300), rl(1e300)];
+    for i in 0..sky.len() {
+        let mut wsum = rl(0.0);
+        let mut ymax = rl(0.0);
+        let mut j = i;
+        while j < sky.len() && wsum < w {
+            let s = *sky.at(j);
+            wsum += s[2];
+            ymax = fmax(ymax, s[1]);
+            j += 1;
+        }
+        if wsum >= w {
+            let x = (*sky.at(i))[0];
+            if ymax < best[1] || (ymax == best[1] && x < best[0]) {
+                best[0] = x;
+                best[1] = ymax;
+            }
+        }
+    }
+    best
+}
+
+/// Raises the skyline over [x, x + w) to `top` and merges equal neighbours.
+#[inline(never)]
+fn sky_put(sky: &mut Vec<[Real; 3]>, x: Real, top: Real, w: Real) {
+    let x1 = x + w;
+    let mut out: Vec<[Real; 3]> = Vec::new();
+    let mut done = false;
+    let mut si = 0;
+    while si < sky.len() {
+        let s = (*(sky.at(si)));
+        si = si.plus(1);
+        let (a, b) = (s[0], s[0] + s[2]);
+        if b <= x || a >= x1 {
+            out.put(s);
+        } else {
+            if a < x {
+                out.put([a, s[1], x - a]);
+            }
+            if !done {
+                out.put([x, top, w]);
+                done = true;
+            }
+            if b > x1 {
+                out.put([x1, s[1], b - x1]);
+            }
+        }
+    }
+    if !done {
+        out.put([x, top, w]);
+    }
+    let mut merged: Vec<[Real; 3]> = Vec::new();
+    for s in &out {
+        let s = *s;
+        let m = merged.len();
+        if m > 0 && (*merged.at(m - 1))[1] == s[1] {
+            (*merged.at_mut(m - 1))[2] += s[2];
+        } else {
+            merged.put(s);
+        }
+    }
+    *sky = merged;
+    discard(out);
+}

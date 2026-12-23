@@ -174,7 +174,7 @@ More scenes are in [examples/](examples).
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
-  (`tools/totex.py` converts photos).
+  (and `unwrap()` makes real UVs for any part; `tools/totex.py` converts photos).
 - **Photo look:** `photo()` sets a room with a window, a lens focused on the subject and film tone.
   Wood grain follows each piece, copies differ a little, and edges are slightly rounded
   ([breakfast_photo.pipe](examples/breakfast_photo.pipe)); `round=0`, `wear=0` and `vary=0` turn these off.
@@ -212,9 +212,9 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
-  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
-  with the same box projection.
+  and the camera. In Blender: File > Import > glTF. The GLB has UVs only where a part had them (an
+  OBJ's own, or made by `unwrap()`; Bob otherwise boxes textures on in world space); for an engine
+  that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds box-projected ones.
 - **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each
   part's name and colour and writes millimetres, so set `units("mm")` (the default is metres). Every
   part must be watertight. It holds no printer settings or bed layout. `bob inspect --json part.stl`
