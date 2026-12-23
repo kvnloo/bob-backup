@@ -724,8 +724,11 @@ fn render_image(sc: &Scene, o: &Opts, sum: &mut render::Rows, moment: usize, las
             break;
         }
     }
-    // A film may have frames without a part, before the first one comes in.
-    if held.hi.x < held.lo.x && all.iter().all(|m| m.faces.is_empty()) {
+    // An empty first moment must not set the camera or exposure for a part that enters later.
+    let empty = held.hi.x < held.lo.x && all.iter().all(|m| m.faces.is_empty());
+    let mut blank = *held;
+    let held = if empty { &mut blank } else { held };
+    if empty && last {
         return Err(m!("nothing to render: the script makes no part, or only empty ones (names that start with _ are not parts)").fail());
     }
     let start = std::time::Instant::now();

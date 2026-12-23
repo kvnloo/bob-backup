@@ -79,6 +79,12 @@ class EmptyRender(unittest.TestCase):
         r = self.run_bob("render", "--out", self.dir / "a.png", "-", source="render(size=(1,4194305))\n")
         self.assertIn("size is at most", r.stderr)
 
+    def test_a_part_can_enter_while_the_shutter_is_open(self):
+        scene = "render(size=(16,12), spp=4, fps=10, shutter=1, threads=1)\n"
+        for parts in (COMES, GOES, ""):
+            r = self.run_bob("render", "--out", self.dir / "a.png", "-", source=scene + parts)
+            self.assertEqual(r.returncode, 0 if parts else 1, r.stderr)
+
     def test_a_film_may_have_frames_without_a_part(self):
         for source in (GOES, COMES):
             for more in ("", ", transparent=true", ', shutter=0.5', ", ground=false"):
