@@ -387,7 +387,7 @@ camera((0,-4,0), (0,0,0), fov=40)
         return [list(f[24 * 96:25 * 96]) for f in w]
 
     def test_one_picture_while_the_shutter_is_open(self):
-        # What changes then stays as at its start: the size, the samples, the clear background, whether it snows.
+        # Size, sample count and transparency stay fixed for the frame.
         with TemporaryDirectory() as d:
             for now, still in (("size=(16,12) if t < 0.05 else (8192,8192)", "size=(16,12)"), ("transparent=t < 0.05", "transparent=true"), ("spp=4 if t < 0.05 else 65537", "spp=4")):
                 pictures = []
@@ -395,9 +395,15 @@ camera((0,-4,0), (0,0,0), fov=40)
                     run("p = box(1)\nrender(size=(16,12), spp=4, shutter=1, fps=10)\nrender(%s)\n" % how, "--render", Path(d) / "a.png")
                     pictures.append((Path(d) / "a.png").read_bytes())
                 self.assertEqual(*pictures)
-            for when in ("t < 0.05", "t > 0.05"):
-                for what in ("snow", "rain"):
-                    run(f"p = box(1)\ns = {what}() if {when} else 0\nrender(size=(16,12), spp=8, shutter=1, fps=10)\n", "--render", Path(d) / "a.png")
+            for what in ("snow", "rain"):
+                pictures = []
+                for when in ("false", "true", "t < 0.05", "t > 0.05"):
+                    run(f"p = box(1)\n{what}(0.5 if {when} else 0, size=4, drift=0, fog=0)\n"
+                        "camera((0,-4,2),(0,0,0),fov=32)\nrender(size=(24,16), spp=8, shutter=1, fps=10, ground=false)\n",
+                        "--render", Path(d) / "a.png")
+                    pictures.append((Path(d) / "a.png").read_bytes())
+                for image in pictures[2:]:
+                    self.assertNotIn(image, pictures[:2], what)
 
     def test_edges_of_what_moves_are_soft(self):
         soft = lambda row: sum(min(row) + 25 < v < max(row) - 25 for v in row)

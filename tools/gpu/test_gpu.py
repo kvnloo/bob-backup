@@ -56,6 +56,12 @@ class Gpu(unittest.TestCase):
                 self.match('box(1) | mat("clay")\nq = sphere(0.4, at=(1.2,0,0.4)) | mat("gold")\n'
                            f"camera((3,-4,2), (0,0,0.3), fov=36)\nphoto({how})\n", 34)
 
+    def test_snow_starts_and_stops_while_the_shutter_is_open(self):
+        self.match('p = box(1) | mat(emissive=(1,0.2,0), emission=1)\n'
+                   'snow(0.5 if t > 0.03 and t < 0.07 else 0, size=4, drift=0, fog=0)\n'
+                   'camera((0,-4,2),(0,0,0),fov=32)\nworld(color=(0.5,0.5,0.5))\n'
+                   'render(shutter=1,fps=10,ground=false,denoise=false,bloom=0,bounces=0)\n', 55)
+
     def test_a_part_too_thin_for_single_precision(self):
         # Turned by a hair, a flat plate is thicker than none, but not in the card's numbers.
         self.match('ground = box(30,30,0.1,at=(100,103,-0.05)) | mat("concrete")\n'

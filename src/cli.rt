@@ -744,24 +744,17 @@ fn render_frame(it: &mut Interp, src: &str, o: &Opts, k: usize, n: usize, fps: u
     // With shutter=, the frame is the mean of moments spread over the time that the shutter is open.
     let open = it.scene.render.shutter.min(rl(1.0));
     let moments = if open > rl(0.0) { (it.scene.render.spp / 2).max(1).min(32) } else { 1 };
-    let r = &it.scene.render;
-    let spp = r.spp.plus(moments).minus(1) / moments;
-    let mut air = it.scene.air;
+    let spp = it.scene.render.spp.plus(moments).minus(1) / moments;
     let mut sum = Vec::new();
     let mut j = 0;
     loop {
         if moments > 1 {
             let at = open * (rl(j.f64()) + 0.5) / moments.f64() + k.f64();
             prepare_frame(it, src, o, at, n, fps, true)?;
-            let sc = &mut it.scene;
-            let r = &mut sc.render;
+            let r = &mut it.scene.render;
             // What falls crosses the air for its part of the time.
             r.shutter = open / moments.f64();
             r.spp = spp;
-            if (sc.air.much > rl(0.0)) != (air.much > rl(0.0)) {
-                air.t = at / fps.f64();
-                sc.air = air;
-            }
         }
         j = j.plus(1);
         let img = render_image(&it.scene, o, &mut sum, j.minus(1), j == moments, &mut it.held)?;

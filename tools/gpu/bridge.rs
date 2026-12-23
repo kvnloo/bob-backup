@@ -783,7 +783,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     let set = set(&gpu.card);
     gpu.ready(set)?;
     let d = gpu.card.driver;
-    let kernels = gpu.kernels[set];
+    let mut kernels = gpu.kernels[set];
     for (t, c) in timings.name.iter_mut().zip(gpu.card.name.bytes()) {
         *t = c;
     }
@@ -847,9 +847,6 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     }
     if !last && moment == 0 {
         sums.room(count * 64, "the moments of the frame")?;
-        if set == AIR {
-            sums.room(count * 16, "the moments of what falls")?;
-        }
     }
     if moment > 0 && (gpu.summed != count || sums.held.is_empty()) {
         return Err("the first moments of this frame are lost".to_owned());
@@ -857,21 +854,28 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     job.outputs = memory.room(count * 64, "the samples")?;
     job.out = memory.room(count * 4, "the picture")?;
     // What falls: the flakes, for every 8 by 8 pixels which of them lie there, and their sum.
-    let mut falls = [0; 4];
+    // Snow or rain may start or stop partway through the shutter.
+    let previous = sums.held.get(1).copied();
+    let mut falls = [0, 0, 0, previous.unwrap_or(0)];
     let flakes = blobs[11].len() / 64;
     if set == AIR {
-        let at = blobs[10].len() - 4;
-        let depths = u32::from_ne_bytes([blobs[10][at], blobs[10][at + 1], blobs[10][at + 2], blobs[10][at + 3]]) as usize;
         job.air = memory.put(blobs[10], "the weather")?;
-        job.depth = memory.room(count * 4 * depths, "the depths of the samples")?;
         if flakes > 0 {
+            let at = blobs[10].len() - 4;
+            let depths = u32::from_ne_bytes(blobs[10][at..].try_into().unwrap()) as usize;
+            job.depth = memory.room(count * 4 * depths, "the depths of the samples")?;
             let (first, list) = tiles(&vectors(blobs[11]), w as usize, h as usize);
             falls = [memory.put(blobs[11], "what falls")?, memory.put(bytes_of(&first), "what falls")?, memory.put(bytes_of(&list), "what falls")?,
-                match sums.held.get(1) { Some(&p) => p, None => memory.room(count * 16, "what falls")? }];
+                match previous {
+                    Some(p) => p,
+                    None if last => memory.room(count * 16, "what falls")?,
+                    None => sums.room(count * 16, "the moments of what falls")?,
+                }];
         }
     }
     timings.build_ms = start.elapsed().as_secs_f64() * 1e3;
 
+    kernels[FALL] = gpu.kernels[AIR][FALL];
     let spent: [std::cell::Cell<(u32, f64, f64)>; 12] = Default::default();
     // A launch is kept to a fraction of a second, or a card that also draws the screen would freeze
     // it and be reset. Samples and pixels per launch do not change the picture.
@@ -949,7 +953,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
         run(FLAKES, &job, true)?;
         tell("light of flakes", flakes);
         job.size = [w, h];
-        job.knobs = [moment, 0];
+        job.knobs = [u32::from(previous.is_some()), 0];
         run(STREW, &job, true)?;
         tell("flakes in the picture", flakes);
     }
@@ -995,7 +999,7 @@ fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgba: &mut [u8]
     } else {
         step(RESOLVE, [a, 0, 0, 0], [0; 2])?;
     }
-    if flakes > 0 {
+    if falls[3] != 0 {
         step(FALL, [a, 0, 0, falls[3]], [moment + 1, 0])?;
     }
     if bloom {

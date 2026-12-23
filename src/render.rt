@@ -3579,6 +3579,15 @@ fn by_day(m: &mut Material, sun: &Light) {
     }
 }
 
+/// Snow or rain can start or stop while the shutter is open. Dry moments hide nothing.
+fn dry(rows: &mut Rows, w: usize, n: usize) {
+    for r in rows.iter_mut() {
+        r.resize(w.times(13), 0.0f32);
+        r.resize(w.times(14), rl(n.f64()).to_f32());
+        r.resize(w.times(20).plus(8), 0.0f32);
+    }
+}
+
 /// Adds the row `o` of the moments before to the row `r`, and scales the sum by `k`; the last time, the
 /// colours of a transparent picture by what the moments cover (`Ctx::part`).
 #[inline(never)]
@@ -4114,6 +4123,13 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         let seed = sc.render.seed.wrapping_add((moment as u64).wrapping_mul(0x5851_F42D_4C95_7F2D));
         trace_rows(ctx_ref, cam_ref, seed, w, h, spp, aspect, threads)
     };
+    let falls = !ctx.fall.is_empty();
+    let fell = !sum.is_empty() && sum.at(0).len() == w.times(20).plus(8);
+    if falls && !fell {
+        dry(sum, w, moment);
+    } else if fell && !falls {
+        dry(&mut rows, w, 1);
+    }
     for (r, o) in rows.iter_mut().zip(sum.iter()) {
         // The last makes it the mean of the moments.
         blend(r, o, w, if last { rl(1.0) / moment.plus(1).f64() } else { rl(1.0) });
@@ -4138,7 +4154,7 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
         }
     }
     let mut fall = Vec::new();
-    if h > 0 && sc.air.much > rl(0.0) {
+    if h > 0 && (falls || fell) {
         // What falls is not noise.
         for r in rows.iter() {
             let mut q = filled(w.times(5), 0.0f32);
