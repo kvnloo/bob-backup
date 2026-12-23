@@ -27,7 +27,8 @@ impl<const N: usize> Lanes<N, f32> {
 }
 
 impl<const N: usize, T: Copy + PartialOrd> Lanes<N, T> {
-    pub(super) fn splat(x: T) -> Self { Self([x; N]) }
+    // Repeating [x; N] can emit memset_pattern16 calls inside the BVH walk on arm64.
+    pub(super) fn splat(x: T) -> Self { Self(from_fn(|_| x)) }
     pub(super) fn from_array(xs: [T; N]) -> Self { Self(xs) }
     pub(super) fn to_array(self) -> [T; N] { self.0 }
     pub(super) fn simd_eq(self, b: Self) -> Mask<N> { Mask(from_fn(|i| self.0[i] == b.0[i])) }
