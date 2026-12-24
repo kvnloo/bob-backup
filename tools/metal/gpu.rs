@@ -796,6 +796,10 @@ pub(super) fn render(
         (1.0 + cam.fwd.z.get() / slope) * (h as f64 * 0.5)
     } else { -1.0 };
     pos_low[3] = f32::from_bits((horizon.fract() * 4294967296.0).round() as u32);
+    let mut forward_low = low(cam.fwd);
+    if ctx.ground.is_some() && !cam.ortho && aperture == 0.0 && horizon < 0.0 && ground.phase[3] == 0.0 {
+        forward_low[3] = (floor - cam.pos.z.get()) as f32;
+    }
     let cfg = Config {
         camera: [
             xyz(pos, cam.tan_half.to_f32()),
@@ -820,7 +824,7 @@ pub(super) fn render(
         ],
         image: hdri,
         pos_low,
-        forward_low: low(cam.fwd),
+        forward_low,
         origin: xyz(origin, horizon.floor() as f32),
         ground,
     };

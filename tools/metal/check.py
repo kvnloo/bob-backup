@@ -376,12 +376,13 @@ render(threads=1,bounces=4,bloom=0,denoise=false)
 """)
 
         # An off-camera part prevents a shared shift for these two tile scales.
-        direct("translated_photo", '(1048576,-1,0),(1048576,0,0),fov=20',
+        photo_mae = direct("translated_photo", '(1048576,-1,0),(1048576,0,0),fov=20',
             'other = box(1,1,1,at=(0,5,0))',
             f'left = box(1,1,2,at=(1048575.5,0.5,0)) | mat(texture="{hdr}",tscale=0.39)',
             f'right = box(1,1,2,at=(1048576.5,0.5,0)) | mat("steel",bump_tex="{hdr}",rough_tex="{hdr}",tscale=0.27,bump=0.8)',
             'sun((0.3,1,0.2),angle=0,strength=3)',
         )
+        check(photo_mae < 0.003, "rounded edge sampled the wrong texture tile")
 
         def reflection(strength):
             return f"""
@@ -455,6 +456,21 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
                 f'wall = box(4,1,4,at=({x},0.5,0)) | mat(shader="{shader}",scale={scale},bump={bump},color=(1,0,0),color2=(0,1,0))',
                 'sun((0,1,0),angle=0,strength=3)',
             )
+
+        # A skipped pane must leave both part and ground coordinates on the camera ray.
+        checker = 'shader="checker",scale=32.300001,color=(1,0,0),color2=(0,1,0)'
+        wall = direct("cutout_wall", '(100.25,-1,0.2),(100,0,0),fov=20',
+            'other = box(1,1,1,at=(0,5,0))',
+            'pane = box(2,0.05,2,at=(100,-0.5,0)) | mat(alpha=0)',
+            f'wall = box(4,1,4,at=(100,0.5,0)) | mat({checker})',
+            'sun((0,1,0),angle=0,strength=3)',
+        )
+        floor = direct("cutout_ground", '(10000,-0.1,10000),(0,0,0),fov=0.002',
+            'marker = box(1,1,1,at=(4,4,0.5))',
+            'pane = box(2,2,0.1,at=(5000,0,5000)) | mat(alpha=0)',
+            f'ground({checker})', 'sun((0,0,-1),angle=0,strength=3)', ground=True,
+        )
+        check(max(wall, floor) < 0.1, "cutout shifted the checker pattern")
 
         # Both the face normal and the part centre lose precision in world space.
         direct("rotated_checker", '(65536,-1,0),(65536,0,0),fov=20',
@@ -616,7 +632,7 @@ render(threads=1,bounces={bounces},bloom=0,denoise={denoise})
         wall_light("close_spot", '"spot",at=(0,-0.00009,0),look=(0,0,0),angle=110,radius=0,power=1e-6', 0.004)
 
         def sphere(name, material, size="2"):
-            fixture(name, "128x80", 12, f"""
+            return fixture(name, "128x80", 12, f"""
 smooth(40)
 item = sphere(1, segs=64, rings=32, at=(0,0,1)) | mat("steel", roughness=0.25, {material})
 light("area", at=(-2,-3,4), look=(0,0,1), size={size}, power=100)
@@ -624,7 +640,7 @@ world(color=(0.1,0.1,0.1))
 camera((1,-4,3),(0,0,1),fov=32)
 """)
 
-        sphere("rectangle", "aniso=0.95", "(2,0.5)")
+        check(sphere("rectangle", "aniso=0.95", "(2,0.5)") < 0.003, "ground shadow drift")
         for mode in ("spun", "sunburst"):
             sphere(mode, f'aniso=0.95, brush="{mode}"')
         sphere("rough_var", "aniso=0.95, rough_var=1")

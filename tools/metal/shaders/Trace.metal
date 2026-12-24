@@ -327,8 +327,12 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
     float3 n = s.n;
     float fp = travel * cfg.params.z * (1.0f + 300.0f * blur);
     uint most = cfg.frame.w;
+    // Keep the pixel offset separate until the ground shadow ray starts.
+    if (s.tri == 0xffffffffu && bounce == 0 && cfg.forwardLow.w != 0.0f) {
+        float t = cfg.forwardLow.w / (cfg.forward.z + path.cameraDelta.z);
+        s.p.xy = fma(cfg.forward.xy, float2(t), o.xy) + t * path.cameraDelta.xy;
+    }
     float eps = epsilon_at(s.p + cfg.origin.xyz);
-    float dist = s.t - seg;
     if (!cfg.options.z && raw.sssColor.w > 0.0f &&
         (raw.color.w == 0.0f || rng.draw() > as_type<uint>(raw.sssExtinction.w))) {
         if (++passes > 64) return false;
@@ -352,10 +356,15 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
             if (abs(residual) < eps * abs(slope))
                 point += fma(d, float3(residual / slope), offset);
         }
+        // A rounded edge can sample the opposite tile if a flat coordinate rounds below zero.
+        if (raw.images.x && s.tri != 0xffffffffu && any(n != s.ng)) {
+            bool3 flat = s.ng.yzx == 0.0f && s.ng.zxy == 0.0f;
+            if (any(flat)) point = select(point, sc.vertices[3u*s.tri].xyz, flat);
+        }
         float3 local = point - raw.tex.xyz;
         if (raw.fx.x != 0.0f && s.tri != 0xffffffffu) {
-            // Add short ray displacements in part space before world rounding loses them.
-            local = select(s.p - raw.tex.xyz, fma(d, float3(dist), o - raw.tex.xyz), abs(raw.tex.xyz) > dist);
+            // Cutouts advance the minimum distance but keep the original ray origin.
+            local = select(s.p - raw.tex.xyz, fma(d, float3(s.t), o - raw.tex.xyz), abs(raw.tex.xyz) > s.t);
             local += (bounce == 0 ? cfg.posLow.xyz : float3(0)) - raw.texLow.xyz;
             if (raw.pattern.x != 0.0f) {
                 float4 plane = sc.attrs[s.tri].plane;
@@ -371,7 +380,7 @@ inline bool path_shade(const thread Scene &sc, thread Path &path, thread Hit &s,
         if (s.tri == 0xffffffffu && cfg.ground.phase.w != 0.0f) {
             ground = &cfg.ground;
             float4 proj = cfg.ground.projection;
-            if (bounce != 0 || passes != 0) {
+            if (bounce != 0) {
                 pattern = float3(fma(d.xy, float2(s.t), (o.xy - cfg.pos.xy) - proj.xy), 0);
             } else if (proj.w != 0.0f) {
                 // Subtract the centre ray analytically before projecting the pixel.
@@ -647,7 +656,9 @@ inline void camera_ray(constant Config &cfg, uint2 xy, float2 halfSize, thread R
         delta *= cfg.forward.w;
         o += delta;
     } else {
-        d += fma(delta, float3(cfg.pos.w), cfg.forwardLow.xyz);
+        float3 offset = fma(delta, float3(cfg.pos.w), cfg.forwardLow.xyz);
+        d += offset;
+        if (cfg.forwardLow.w != 0.0f) delta = offset;
         // Subtract before rounding. One lost jitter bit can skip a ground tile.
         if (cfg.origin.w >= 0.0f && abs(d.z) < 0.01f) {
             uint fraction = as_type<uint>(cfg.posLow.w);

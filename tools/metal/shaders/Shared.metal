@@ -88,7 +88,7 @@ struct Config {
     uint4 options;  // seed low, seed high, all opaque, transparent background
     World world;
     float4 posLow;  // camera position remainder, w fractional horizon row (bitcast Q0.32)
-    float4 forwardLow; // forward vector remainder
+    float4 forwardLow; // forward remainder, w signed pinhole ground height or zero
     float4 origin;  // scene origin, w integer horizon row or -1
     Ground ground;
 };
