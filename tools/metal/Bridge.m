@@ -183,7 +183,8 @@ static int trace(BobPipelines *p, Frame *f, Error err) {
                     [enc setBuffer:f->pixels offset:0 atIndex:10];
                     uint32_t job[] = { s, MIN(batch, f->samples - s), x, y, f->guideOffset };
                     [enc setBytes:job length:sizeof(job) atIndex:11];
-                    MTLSize grid = MTLSizeMake(MIN(tileW, f->width - x), MIN(tileH, f->height - y), 1);
+                    // Keep each horizontal block of eight in one SIMD group, including short rows.
+                    MTLSize grid = MTLSizeMake((MIN(tileW, f->width - x) + 7u) & ~7u, MIN(tileH, f->height - y), 1);
                     [enc dispatchThreads:grid threadsPerThreadgroup:group];
                     [enc endEncoding];
                     [cmd commit];
@@ -204,12 +205,12 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings,
     NSUInteger plane = count * 16;
     id<MTLBuffer> a = f->pixels, b = f->pixels;
     if (denoise) {
-        // Filtered light (float4), noise allowance (float) and optional coverage (float).
-        a = [device newBufferWithLength:count * (f->clear ? 24 : 20) options:MTLResourceStorageModePrivate];
+        a = [device newBufferWithLength:plane options:MTLResourceStorageModePrivate];
     } else if (bloom) {
         b = [device newBufferWithLength:2 * plane options:MTLResourceStorageModePrivate];
     }
-    NSUInteger bytes = count * (f->clear ? 4 : 3);
+    // The denoiser borrows the output buffer for one float per pixel until the final pass.
+    NSUInteger bytes = count * (denoise || f->clear ? 4 : 3);
     id<MTLBuffer> out = [device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     if (!out || !a || !b)
         return fail(err, @"Cannot allocate the Metal image buffers");
@@ -226,7 +227,7 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings,
     if (denoise) {
         [enc setComputePipelineState:p->kernels[Prepare]];
         [enc setBuffer:f->pixels offset:0 atIndex:1];
-        [enc setBuffer:a offset:plane atIndex:3];
+        [enc setBuffer:out offset:0 atIndex:3];
         [enc dispatchThreads:grid threadsPerThreadgroup:group];
         [enc setComputePipelineState:p->kernels[Filter]];
         for (uint32_t pass = 0; pass < 6; ++pass) {
@@ -246,7 +247,7 @@ static int finish(BobPipelines *p, const Frame *f, const float *settings,
         }
     }
     [enc setComputePipelineState:p->kernels[Finish]];
-    [enc setBuffer:out offset:0 atIndex:3];
+    if (!denoise || bloom) [enc setBuffer:out offset:0 atIndex:3];
     [enc dispatchThreads:grid threadsPerThreadgroup:group];
     [enc endEncoding];
     // Post-processing shares the ordered queue with tracing, so the last sample batches

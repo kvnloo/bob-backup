@@ -23,7 +23,7 @@ if "BOB_GPU_LIB" in os.environ:  # the pictures are made in another folder
 
 
 class Gpu(unittest.TestCase):
-    def match(self, script, least, size="96x54", spp="16"):
+    def match(self, script, least, size="96x54", spp="16", alpha=False):
         """Both pictures of a script, which may use the files in scenes/, are alike to `least` dB."""
         got = []
         with TemporaryDirectory() as d:
@@ -35,7 +35,9 @@ class Gpu(unittest.TestCase):
                                    input=script, text=True, capture_output=True, cwd=HERE / "scenes")
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("on the CPU", r.stderr)
-                got.append(unpack(path.read_bytes()))
+                got.append(unpack(path.read_bytes(), alpha))
+                self.assertEqual(len(got[-1]), math.prod(map(int, size.split("x"))))
+                self.assertEqual(len(got[-1][0]), 4 if alpha else 3)
         off = [(x - y) ** 2 for a, b in zip(*got) for x, y in zip(a, b)]
         self.assertGreater(10 * math.log10(65025 * len(off) / max(sum(off), 1)), least)
 
@@ -110,6 +112,12 @@ render(size=(86,86) if t < 0.1 else (16,12),shutter=1,fps=10,ground=false,denois
             self.assertIn("backend=gpu", r.stdout)
             self.assertIn("spp=4", r.stdout)
             self.assertEqual(unpack(Path(d, "gpu_0000.png").read_bytes()), unpack(Path(d, "cpu_0000.png").read_bytes()))
+
+    def test_snow_preserves_hdr_and_half_byte_coverage(self):
+        self.match('p = box(2)\nsnow(0.01, size=4, drift=0, fog=0)\n'
+                   'camera((0,-4,0),(0,0,0),fov=45)\nworld(color=(1,1,1),strength=2e19)\n'
+                   'render(transparent=true,ground=false,denoise=false,exposure=-58,bounces=1,clamp=0)\n',
+                   67, size="16x12", spp="10", alpha=True)
 
     def test_a_part_too_thin_for_single_precision(self):
         # Turned by a hair, a flat plate is thicker than none, but not in the card's numbers.

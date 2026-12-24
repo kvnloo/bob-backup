@@ -1,8 +1,7 @@
 // Port of Bob's non-local means filter (denoise in src/render.rt). A pixel is averaged with those
 // around that differ from it by no more than their noise explains. Two images are filtered the
 // same way: the albedo, then the light, which is the colour over the filtered albedo plus 0.2.
-// Keep each guide's variance in its fourth lane. Only the noise multiplier and coverage need
-// separate storage once preparation frees the colour and variance planes for the filter.
+// The variance plane becomes filtered albedo. Its fourth lane keeps coverage through all passes.
 kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
                             device float4 *pixels [[buffer(1)]],
                             device float4 *light [[buffer(2)]],
@@ -39,7 +38,6 @@ kernel void denoise_prepare(constant Config &cfg [[buffer(0)]],
     float share = sum.x / 9.0f;
     share /= share + dot(mean,mean) / 81.0f + 1e-4f;
     guides[i] = 1.0f + 2.5f * saturate((share - 0.07f) * 20.0f) / (1.0f + 20000.0f * (v.y + v.z));
-    if (cfg.options.w) guides[plane + i] = pixels[i].w;
 }
 
 // Squared distance less the noise's share of it, over the noise.
@@ -113,13 +111,13 @@ kernel void denoise_atrous(constant Config &cfg [[buffer(0)]],
     const float r = 1.0f / max(weightSum, 1e-30f);
     float3 filtered = sum * r;
     if (pass == 5) {
-        light[i] = float4(filtered * (paint[i].xyz + 0.2f), cfg.options.w ? guides[plane + i] : 0.0f);
+        light[i] = float4(min(filtered * (paint[i].xyz + 0.2f), float3(PIXEL_LIMIT)), paint[i].w);
         return;
     }
     if (pass == 1) {
-        paint[i] = float4(filtered, 0.0f);
+        paint[i].xyz = filtered;
         float3 inv = 1.0f / (filtered + 0.2f);
-        light[i] = float4(light[i].xyz * inv, light[i].w * dot(inv,inv) / 3.0f);
+        light[i] = limited_pixel(light[i].xyz * inv, light[i].w * dot(inv,inv) / 3.0f);
         return;
     }
     // Neighbours averaged before share noise, so less of it goes than the weights say.

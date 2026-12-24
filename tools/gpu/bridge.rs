@@ -982,11 +982,7 @@ unsafe fn frame(blobs: &[&[u8]; 12], settings: [f32; 4], denoise: bool, rgb: *mu
     job.size = [w, h];
     let mut step = |kernel: usize, images: [Ptr; 4], knobs: [u32; 2]| {
         (job.images, job.knobs) = (images, knobs);
-        run(kernel, &job, false)?;
-        if kernel == FALL {
-            job.config[22] = 65536; // the samples that it counts from then on
-        }
-        Ok::<(), String>(())
+        run(kernel, &job, false)
     };
     if denoise {
         let (paint, guides) = (b + stride as Ptr, b + 2 * stride as Ptr);

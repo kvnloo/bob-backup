@@ -700,7 +700,30 @@ inline float light_m2(float3 sum, float n, float3 c) {
     return dot(d,d) * (n / (n + 1.0f));
 }
 
+// Bob rounds coverage to a byte before compositing snow or rain.
+inline float coverage(float hits, uint samples) {
+    return float((uint(hits) * 255u + samples / 2u) / samples);
+}
+
 #ifndef BOB_GPU
+// Bob tests the exposed variance and coverage of eight adjacent pixels together.
+inline bool converged(float4 color, float m2, float exposure, uint samples, float least,
+                      uint x, uint width, uint lane) {
+    float k = exposure / float(samples);
+    float3 mean = color.xyz * k;
+    float m = dot(mean, mean);
+    float part = color.w / float(samples);
+    // Include misses as zero for the stopping test.
+    float variance = m2 * k * exposure + m * ((float(samples) - color.w) / max(color.w, 1.0f));
+    float rough = part * (1.0f - part) + variance / (sqrt(m) + 0.05f);
+    for (ushort step = 1; step < 8; step *= 2) {
+        float other = simd_shuffle_xor(rough, step);
+        if ((x ^ step) < width) rough += other;
+    }
+    // Only the first lane is guaranteed to have the full sum in a short block.
+    return simd_shuffle(rough, ushort(lane & ~7u)) < least * float(min(8u, width - (x & ~7u)));
+}
+
 kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          const device float4 *vertices [[buffer(1)]],
                          const device Attr *attrs [[buffer(2)]],
@@ -713,55 +736,72 @@ kernel void trace_pixels(constant Config &cfg [[buffer(0)]],
                          primitive_acceleration_structure geometry [[buffer(9)]],
                          device float4 *outputs [[buffer(10)]],
                          constant MetalJob &job [[buffer(11)]],
+                         uint lane [[thread_index_in_simdgroup]],
                          uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + uint2(job.x, job.y);
     if (any(xy >= cfg.frame.xy)) return;
     uint id = xy.y * cfg.frame.x + xy.x;
     Scene sc = {&cfg,vertices,attrs,edges,materials,lights,emitters,info,pixels,geometry};
     uint stride = job.guideOffset;
-    float4 color = 0, squares = 0, albedoSum = 0, normalSum = 0;
+    float4 color = 0, albedoSum = 0, normalSum = 0;
+    float3 squares = 0;
     if (job.start) {
-        color = outputs[id];
         if (stride) {
-            squares = outputs[stride + id];
             albedoSum = outputs[2 * stride + id];
+            if (albedoSum.w != 0.0f) return; // finished in an earlier batch
+            squares = outputs[stride + id].xyz;
             normalSum = outputs[3 * stride + id];
         }
+        color = outputs[id];
     }
     Rng rng;
     rng.init(cfg.options.xy,id);
     float2 halfSize = 0.5f * float2(cfg.frame.xy);
     Path path;
     uint end = job.start + job.count;
+    uint total = cfg.frame.z;
+    bool adaptive = stride && total >= 16u && cfg.world.room.w > 0.0f;
     for (uint s = job.start; s < end; ++s) {
         rng.start(s);
         camera_ray(cfg, xy, halfSize, rng, path);
         trace_path(sc, path, rng);
-        if (path.missed) continue;
-        float3 c = path.L, albedo = path.albedo, normal = path.normal;
-        if (!all(isfinite(c))) c = 0.0f;
-        color += float4(c, 1.0f);
-        if (stride) {
-            if (!all(isfinite(albedo))) albedo = 0.0f;
-            if (!all(isfinite(normal))) normal = 0.0f;
-            squares.xyz += float3(dot(c,c), dot(albedo,albedo), dot(normal,normal));
-            albedoSum.xyz += albedo;
-            normalSum.xyz += normal;
+        if (!path.missed) {
+            float3 c = path.L, albedo = path.albedo, normal = path.normal;
+            if (!all(isfinite(c))) c = 0.0f;
+            if (stride) {
+                if (!all(isfinite(albedo))) albedo = 0.0f;
+                if (!all(isfinite(normal))) normal = 0.0f;
+                squares += float3(light_m2(color.xyz, color.w, c), dot(albedo,albedo), dot(normal,normal));
+                albedoSum.xyz += albedo;
+                normalSum.xyz += normal;
+            }
+            color += float4(c, 1.0f);
+        }
+        uint n = s + 1u;
+        if (adaptive && (n == total / 4u || n == total / 2u)) {
+            float least = n == total / 4u ? 0.003f : 0.015f;
+            if (converged(color, squares.x, cfg.world.room.w, n, least, xy.x, cfg.frame.x, lane)) {
+                albedoSum.w = 1.0f;
+                end = n;
+                break;
+            }
         }
     }
-    if (end == cfg.frame.z) {
+    if (end == total || albedoSum.w != 0.0f) {
         float inv = 1.0f / max(color.w, 1.0f);
-        color.xyz *= inv;
+        color.xyz = min(color.xyz * inv, float3(PIXEL_LIMIT));
         if (stride) {
             albedoSum.xyz *= inv;
             normalSum.xyz *= inv;
-            float3 means = float3(dot(color.xyz,color.xyz), dot(albedoSum.xyz,albedoSum.xyz), dot(normalSum.xyz,normalSum.xyz));
-            squares.xyz = color.w > 1.0f ? max(squares.xyz * inv - means, 0.0f) * inv : float3(0);
+            float3 means = float3(0.0f, dot(albedoSum.xyz,albedoSum.xyz), dot(normalSum.xyz,normalSum.xyz));
+            squares = color.w > 1.0f ? max(squares * inv - means, 0.0f) * inv : float3(0);
+            squares.x = min(squares.x, PIXEL_LIMIT);
         }
+        if (cfg.options.w) color.w = coverage(color.w, end);
     }
     outputs[id] = color;
     if (stride) {
-        outputs[stride + id] = squares;
+        outputs[stride + id] = float4(squares, color.w);
         outputs[2 * stride + id] = albedoSum;
         outputs[3 * stride + id] = normalSum;
     }

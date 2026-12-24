@@ -112,7 +112,6 @@ kernel void finish_image(constant Config &cfg [[buffer(0)]],
                          12.92f * t, t <= 0.0031308f);
     out[i] = packed_uchar3(saturate(srgb) * 255.0f + 0.5f);
     if (cfg.options.w != 0u) {
-        uint alpha = (uint(color[i].w) * 255u + cfg.frame.z / 2u) / cfg.frame.z;
-        ((device uchar *)out)[3u * cfg.frame.x * cfg.frame.y + i] = uchar(alpha);
+        ((device uchar *)out)[3u * cfg.frame.x * cfg.frame.y + i] = uchar(color[i].w);
     }
 }

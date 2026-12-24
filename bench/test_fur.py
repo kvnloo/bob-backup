@@ -28,7 +28,7 @@ def picture(source):
     return pictures(source)[0]
 
 
-def unpack(data):
+def unpack(data, alpha=False):
     at, raw = 8, b""
     while at < len(data):
         n, kind = struct.unpack_from(">I4s", data, at)
@@ -38,6 +38,7 @@ def unpack(data):
         if kind == b"IDAT":
             raw += data[at + 8:at + 8 + n]
         at += 12 + n
+    channels = step if alpha else 3
     raw, line, out = zlib.decompress(raw), bytes(w * step), []
     for y in range(h):
         kind, row = raw[y * (w * step + 1)], bytearray(raw[y * (w * step + 1) + 1:(y + 1) * (w * step + 1)])
@@ -47,7 +48,7 @@ def unpack(data):
             paeth = min((a, b, c), key=lambda v: abs(p - v))
             row[i] = (row[i] + (0, a, b, (a + b) // 2, paeth)[kind]) & 255
         line = bytes(row)
-        out += [tuple(row[i:i + 3]) for i in range(0, len(row), step)]
+        out += [tuple(row[i:i + channels]) for i in range(0, len(row), step)]
     return out
 
 

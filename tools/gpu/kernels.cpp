@@ -139,7 +139,7 @@ FN void add_fall(const Job &j, uint2 p) {
     j.d[i] = j.knobs.x == 0u ? sum : j.d[i] + sum;
 }
 FN void put_fall(const Job &j, uint i) {
-    j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x), j.cfg.options.w != 0u, float(j.cfg.frame.z));
+    j.a[i] = fallen(j.a[i], j.d[i] / float(j.knobs.x));
 }
 ENTRY(bob_flakes) EACH_ROW(light_flakes(j, p.y * j.size.x + p.x))
 ENTRY(bob_strew) EACH_ROW(add_fall(j, p))

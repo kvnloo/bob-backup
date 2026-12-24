@@ -156,7 +156,7 @@ FIELD_EXEMPT = {
     "World.hdri": "the HDRI is the last image",
     "World.hdri_rot": "Env.rot",
     "Ctx.emit_le": "the shaders read emission from the material",
-    "Ctx.exp": "the cards trace all samples of every pixel",
+    "Ctx.exp": "Metal receives the same exposure separately",
     "Ctx.emit_near": "only a faster way into emit_cdf",
     "Ctx.emit_ng": "the shaders take normals from the triangle",
     "Ctx.part": "how the CPU adds up the moments of motion blur",
@@ -318,6 +318,17 @@ photo(threads=1,ground=false,bounces=0,bloom=0,denoise=false,exposure=1,lens=0)
             check(metrics(cpu[3::4], alpha)[0] < 0.01, "incorrect alpha")
             check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
+        # A bright, steady half of one block must not hide noise in the other half.
+        clear.write_text("""
+left = box(4,1,6,at=(-2,0.5,0)) | mat(emissive=(0.8,0.3,0.1),emission=500000)
+right = box(4,1,6,at=(2,0.5,0)) | mat(alpha=0.1,emissive=(0.1,0.1,0.1),emission=1)
+camera((0,-4,0),(0,0,0),fov=36)
+render(threads=1,transparent=true,bounces=0,denoise=true,exposure=0)
+""")
+        for mode in ("cpu", "gpu"):
+            render(clear, mode, "8x8", 128)
+        check(rgb(tmp / "cpu.png", "8x8", alpha=True)[3::4] ==
+              rgb(tmp / "gpu.png", "8x8", alpha=True)[3::4], "bright neighbour changed coverage")
         print("PASS straight alpha, sample batches and unfiltered coverage")
 
         # A third box can reorder the BVH and trigger automatic material variation. Keep the wall fixed.
@@ -423,13 +434,22 @@ ground(shader="checker", scale=2)
 camera((0,-3,1.3),(0,0,1),fov=40)
 render(threads=1,bounces=6,bloom=0,denoise=false)
 """)
-        fixture("glass_on_ground", "192x120", 16, """
+        grazing = fixture("grazing_glass", "24x16", 2, """
+pane = box(6,6,1,z0=-1) | rot(30,0,0,origin=(0,0,0)) | move(0,0,1) | mat("glass",roughness=0.12)
+world(color=(1,1,1))
+camera((0,-3,-0.65),(0,0,1),fov=0.1)
+render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
+""")
+        check(grazing < 0.1, "grazing ray hit the same pane twice")
+        glass_mae = fixture("glass_on_ground", "192x120", 16, """
 slab = box(4,4,0.5,z0=0) | mat("glass")
 ground(color=(0.8,0.3,0.1), shader="checker", scale=2)
 world(color=(0.3,0.4,0.7))
 sun((0.2,0.1,-1), strength=3)
 camera((1,-4,4),(0,0,0),fov=36)
 """)
+        # At 16 spp Bob starts testing blocks for convergence.
+        check(glass_mae < 0.1, "adaptive sampling mismatch")
         direct("distant_wall", '(1024,-1024,0),(0,0,0),fov=0.01',
             'wall = box(2,1,2,at=(0,0.5,0))',
             'sun((1,1,0),strength=3)', size="64x32", spp=8,

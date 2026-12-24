@@ -133,7 +133,7 @@ kernel void denoise_paint(constant Config &cfg [[buffer(0)]],
     const uint i = xy.y * cfg.frame.x + xy.x;
     float3 a = paint[i].xyz + 0.2f;
     if (restore != 0u) {
-        light[i] = float4(min(light[i].xyz * a, float3(PIXEL_LIMIT)), pixels[i].normal.w);
+        light[i] = float4(min(light[i].xyz * a, float3(PIXEL_LIMIT)), cfg.options.w ? coverage(pixels[i].normal.w, cfg.frame.z) : 255.0f);
     } else {
         float3 r = 1.0f / a;
         light[i] = limited_pixel(light[i].xyz * r, light[i].w * dot(r,r) / 3.0f);
@@ -228,5 +228,5 @@ kernel void resolve_color(constant Config &cfg [[buffer(0)]],
     uint i = p.y * cfg.frame.x + p.x;
     float hits = pixels[i].normal.w;
     float3 c = pixels[i].color.xyz / max(hits, 1.0f);
-    color[i] = float4(moment ? c : min(c, float3(PIXEL_LIMIT)), hits);
+    color[i] = float4(moment ? c : min(c, float3(PIXEL_LIMIT)), cfg.options.w ? coverage(hits, cfg.frame.z) : 255.0f);
 }

@@ -83,18 +83,20 @@ inline float4 strew(const device Flake *flakes, const device uint *list, uint co
         sum += float4(light.xyz * on, on);
         hides += (1.0f - hides) * on;
     }
-    return float4(sum.xyz * (hides / max(sum.w, 1e-9f)), hides);
+    // Bob stores transmittance as a float per moment. Accumulate opacity so dry moments add zero.
+    float through = 1.0f - hides;
+    return float4(min(sum.xyz * (hides / max(sum.w, 1e-9f)), float3(PIXEL_LIMIT)), 1.0f - through);
 }
 
 // Puts it over the finished picture.
-inline float4 fallen(float4 color, float4 fall, bool clear, float samples) {
-    float by = 1.0f - fall.w, whole = 1.0f;
-    if (clear) {
-        // Over nothing it is there on its own.
-        float had = color.w / samples;
-        whole = 1.0f - (1.0f - had) * by;
-        by *= had;
-    }
-    // finish_image() counts what is covered in samples, of which there are 65536 here.
-    return float4((color.xyz * by + fall.xyz) / max(whole, 1e-9f), floor(whole * 65536.0f + 0.5f));
+inline float4 fallen(float4 color, float4 fall) {
+    const float unit = 1.0f / 255.0f;
+    float by = 1.0f - fall.w;
+    float delta = color.w - 255.0f;
+    float alpha = fma(delta, by, 255.0f);
+    // A value just below a half-byte can round up to it. Test the difference directly.
+    float lo = floor(alpha);
+    float rounded = lo + float(fma(delta, by, 254.5f - lo) >= 0.0f);
+    by *= color.w * unit;
+    return float4((color.xyz * by + fall.xyz) / max(alpha * unit, 1e-9f), rounded);
 }

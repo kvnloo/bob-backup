@@ -820,7 +820,7 @@ pub(super) fn render(
             xyz(world.glow, world.glow_height.to_f32()),
             xyz(world.fog_color.mul(world.strength), world.fog_height.to_f32()),
             [rotation, (world.sweep.x - origin.x).to_f32(), (world.sweep.y - origin.y).to_f32(), world.sweep.z.to_f32()],
-            xyz(world.room, 0.0),
+            xyz(world.room, exposure as f32),
             xyz(indirect, f32::from(ground_opaque)),
         ],
         image: hdri,
