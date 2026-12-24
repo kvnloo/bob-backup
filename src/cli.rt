@@ -667,6 +667,13 @@ fn decode_hdr(b: &[u8]) -> Option<(usize, usize, Vec<V3>)> {
     Some((w, h, px))
 }
 
+fn check_size(sc: &Scene) -> Result<(), Fail> {
+    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
+        return Err(fail(st("render: size is at most 8192x4096 pixels in all")));
+    }
+    Ok(())
+}
+
 /// Evaluates the script again for the time `at` (in frames) if `again`, and gets its scene ready to
 /// render: the threads, the limits and the pictures it uses.
 #[unconfined]
@@ -698,9 +705,7 @@ fn prepare_frame(it: &mut Interp, src: &str, o: &Opts, at: Real, n: usize, fps: 
         };
     }
     sc.render.threads = sc.render.threads.min(256);
-    if sc.render.width.max(8).saturating_mul(sc.render.height.max(8)) > 1 << 25 {
-        return Err(fail(st("render: size is at most 8192x4096 pixels in all")));
-    }
+    check_size(sc)?;
     if sc.render.spp > 1 << 16 {
         return Err(m!("render: spp is at most 65536").fail());
     }
@@ -1039,6 +1044,43 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         n = sc.clips.iter().map(|c| c.frames(rl(fps.f64())).to_usize()).sum();
     }
     allowed(o, n, fps, past)?;
+    if n > 1 && (!o.renders.is_empty() || (o.json && !o.quiet && o.visibility)) {
+        // The box round all the film shows, from a few of its frames.
+        let mut held = Held::new();
+        // The highest that all of it is above in one of them.
+        let mut top = rl(-1e300);
+        let mut j = 1;
+        let m = n.min(9).minus(1);
+        // Visit frame zero last so the report and exports use the resolved timing.
+        while j <= m.up() {
+            let k = if j > m { 0 } else { n.minus(1).times(j) / m.max(1) };
+            let res = eval_loaded(&mut it, &src, o, rl(k.f64()), n, fps);
+            if k == 0 {
+                res?;
+            }
+            let mut low = rl(1e300);
+            for (name, m) in &it.scene.parts {
+                if !m.faces.is_empty() && (o.scene || it.scene.shown(name)) {
+                    let (lo, hi) = m.bbox();
+                    low = fmin(low, lo.z);
+                    held.lo = held.lo.min(lo);
+                    held.hi = held.hi.max(hi);
+                }
+            }
+            top = fmax(top, low);
+            j = j.up();
+        }
+        // Who stands on z = 0 and only at times goes a little lower, as with the tip of a sword, keeps
+        // the ground there.
+        let h = held.hi.z - held.lo.z;
+        if held.lo.z > h * -0.1 && top > h * -1e-3 {
+            held.lo.z = fmax(held.lo.z, fmin(top, rl(0.0)));
+        }
+        it.held = held;
+    } else if n != o.frames.max(1) || fps != fps0 {
+        eval_loaded(&mut it, &src, o, rl(0.0), n, fps)?;
+    }
+    let sc = &it.scene;
     // Which parts to export.
     // The parts bound to a skeleton go out together, body, eyes and clothes, in place of the last part.
     let bound = sc.parts.iter().any(|p| p.1.mat.bind().is_some() && sc.shown(&p.0));
@@ -1088,7 +1130,8 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
     if !o.outs.is_empty() && picked(sc, &chosen).iter().any(|p| p.1.mat.fur().is_some()) {
         warns.put(t!("fur() shows in renders only: the file has the part without its strands").text());
     }
-    let mut pj = String::new();
+    let json = o.json && !o.quiet;
+    let mut pj = if json { w!(",\"parts\":{").text() } else { String::new() };
     let mut lines: Vec<Line> = Vec::new();
     // The checks of each part; what a copy of it elsewhere shows of them is the same.
     let (mut known, mut reports): (Vec<&Mesh>, Vec<Report>) = (Vec::new(), Vec::new());
@@ -1113,37 +1156,28 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
             lines.put(line_of(n, m, r));
         }
     }
-    let t1 = std::time::Instant::now();
-    if n > 1 && !o.renders.is_empty() {
-        // The box round all the film shows, from a few of its frames.
-        let mut held = Held::new();
-        // The highest that all of it is above in one of them.
-        let mut top = rl(-1e300);
-        let mut j = 0;
-        let m = n.min(9).minus(1);
-        while j <= m {
-            // An error is told when its frame is rendered.
-            let _ = eval_loaded(&mut it, &src, o, rl((n.minus(1).times(j) / m.max(1)).f64()), n, fps);
-            let mut low = rl(1e300);
-            for (name, m) in &it.scene.parts {
-                if !m.faces.is_empty() && (o.scene || it.scene.shown(name)) {
-                    let (lo, hi) = m.bbox();
-                    low = fmin(low, lo.z);
-                    held.lo = held.lo.min(lo);
-                    held.hi = held.hi.max(hi);
+    if json {
+        put!(pj, '}');
+        if o.full || !sc.lights.is_empty() {
+            put!(pj, w!(",\"lights\":"), sc.lights.len());
+        }
+        if o.visibility {
+            check_size(sc)?;
+            let vis = render::visibility(sc, o.scene, &it.held);
+            put!(pj, t!(",\"visibility\":{\"width\":"), vis.w, w!(",\"height\":"), vis.h, w!(",\"parts\":{"));
+            for (i, (name, _)) in sc.parts.iter().enumerate() {
+                put!(pj, Sep);
+                put!(pj, Quoted(name, true), t!(":{\"visible_pixels\":"), (*vis.pixels.at(i)), t!(",\"visible_bbox_px\":"));
+                match *vis.bbox.at(i) {
+                    Some(b) => put!(pj, '[', b[0], ',', b[1], ',', b[2], ',', b[3], ']'),
+                    None => put!(pj, w!("null")),
                 }
+                put!(pj, '}');
             }
-            top = fmax(top, low);
-            j = j.up();
+            put!(pj, w!("}}"));
         }
-        // Who stands on z = 0 and only at times goes a little lower, as with the tip of a sword, keeps
-        // the ground there.
-        let h = held.hi.z - held.lo.z;
-        if held.lo.z > h * -0.1 && top > h * -1e-3 {
-            held.lo.z = fmax(held.lo.z, fmin(top, rl(0.0)));
-        }
-        it.held = held;
     }
+    let t1 = std::time::Instant::now();
     let mut render_stats = String::new();
     let mut k = 0;
     while k < n && !o.renders.is_empty() {
@@ -1151,7 +1185,6 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         k += 1;
     }
     let spent = spent + rl(t1.elapsed().as_secs_f64());
-    let sc = &it.scene;
     let total = (spent * 1000.0).0;
     if o.quiet {
         for w in &warns {
@@ -1166,10 +1199,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         } else {
             put!(j, Fixed(rl(total), 0));
         }
-        put!(j, w!(",\"parts\":{"), pj, w!("}"));
-        if o.full || !sc.lights.is_empty() {
-            put!(j, w!(",\"lights\":"), sc.lights.len());
-        }
+        put!(j, pj);
         for (key, xs) in [("warnings", &warns), ("log", &log), ("written", &*written)] {
             if o.full || !xs.is_empty() {
                 put!(j, w!(",\""), key, w!("\":["));
@@ -1180,20 +1210,6 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
                 put!(j, ']');
             }
         }
-        if o.visibility {
-            let vis = render::visibility(sc);
-            put!(j, t!(",\"visibility\":{\"width\":"), vis.w, w!(",\"height\":"), vis.h, w!(",\"parts\":{"));
-            for (i, (name, _)) in sc.parts.iter().enumerate() {
-                put!(j, Sep);
-                put!(j, Quoted(name, true), t!(":{\"visible_pixels\":"), (*vis.pixels.at(i)), t!(",\"visible_bbox_px\":"));
-                match *vis.bbox.at(i) {
-                    Some(b) => put!(j, '[', b[0], ',', b[1], ',', b[2], ',', b[3], ']'),
-                    None => put!(j, w!("null")),
-                }
-                put!(j, '}');
-            }
-            put!(j, w!("}}"));
-        }
         if o.full || !render_stats.is_empty() {
             put!(j, w!(",\"render\":"), Quoted(&render_stats, true));
         }
@@ -1203,7 +1219,7 @@ fn eval_with(mut it: &mut Interp, chosen: &mut Vec<usize>, mut written: &mut Vec
         for w in &warns {
             complain_as("warning: ", w);
         }
-        say_s(words!(w!("OK ["), Fixed(rl(total), 2), w!("ms] parts="), sc.parts.len(), '\n'));
+        say_s(words!(w!("OK ["), Fixed(rl(total), 2), w!("ms] parts="), lines.len(), '\n'));
         say_parts(&lines);
         for l in &log {
             say_line(&l);

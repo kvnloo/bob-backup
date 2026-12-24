@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 
 
@@ -102,15 +103,52 @@ render(size=(64,64),ground=false,spp=1)
         self.assertGreater(vis["parts"]["g"]["visible_pixels"], 0)
         self.assertEqual(vis["parts"]["b"]["visible_pixels"], 0)
 
+    def test_scene_includes_helpers_and_reports_frame_zero(self):
+        src = """
+p = box(6) | move(0 if frame == 0 and frames == 2 and fps == 10 else 10,0,0)
+q = p | move(10,0,0)
+light("point",at=(0,-3,3),power=100) if t == 0 else 0
+camera((0,-10,0),(0,0,0),fov=10)
+render(size=(8,8),spp=1,ground=false,frames=2,fps=10)
+"""
+        self.assertEqual(self.visibility(src)["parts"]["p"]["visible_pixels"], 0)
+        visible = self.visibility(src, "--scene")
+        self.assertEqual(visible["parts"]["p"]["visible_pixels"], 64)
+        with TemporaryDirectory() as d:
+            result = self.run_bob(src, "--scene", "--visibility", "--render", Path(d) / "f.png")
+        doc = json.loads(result.stdout)
+        self.assertEqual(doc["lights"], 1)
+        self.assertEqual(doc["visibility"], visible)
+
+    def test_visibility_uses_film_bounds(self):
+        film = "render(size=(32,32),frames=2,ground=false)\n"
+        moving = self.visibility(film + "p = box(1) | move(10*frame,0,0)\n")
+        both = self.visibility(film + "p = box(1)\nq = box(1) | move(10,0,0)\n")
+        self.assertEqual(moving["parts"]["p"], both["parts"]["p"])
+
+    def test_ground_contact_depends_on_which_face_the_ray_hits(self):
+        for z, pixels in ((100, 64), (-100, 64), (0.000004, 0)):
+            vis = self.visibility(f"""
+p = box(6,6,8e-6,z0=0)
+camera((0,0,{z}),(0,0,0),fov=1)
+render(size=(8,8),ground=true)
+""")
+            self.assertEqual(vis["parts"]["p"]["visible_pixels"], pixels, z)
+
     def test_ground_can_occlude_but_is_not_a_part(self):
         vis = self.visibility("""
-p = box(1,1,1) | move(0,0,2)
+p = sphere(0.5) | move(0,0,2)
 camera((0,-5,-2),(0,0,2),fov=40)
 render(size=(64,64),ground=true,spp=1)
 """)
         self.assertEqual(list(vis["parts"]), ["p"])
         self.assertEqual(vis["parts"]["p"]["visible_pixels"], 0)
         self.assertIsNone(vis["parts"]["p"]["visible_bbox_px"])
+
+    def test_visibility_alone_obeys_the_render_size_limit(self):
+        for size in ("1,4194305", "4194305,1"):
+            result = self.run_bob(f"render(size=({size}))\n", "--visibility")
+            self.assertIn("size is at most", json.loads(result.stdout)["error"])
 
     def test_size_option_and_normal_output_unchanged(self):
         vis = self.visibility(self.panel(), "--size", "64x48")

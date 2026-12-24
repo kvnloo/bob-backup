@@ -1,7 +1,7 @@
 --- cli.rs
 +++ cli.rs
 @@ -665,11 +665,14 @@
-     Some((w, h, px))
+     Ok(())
  }
  
 +mod frames;
@@ -31,8 +31,8 @@
  
 @@ -1138,12 +1147,7 @@
          }
-         it.held = held;
      }
+     let t1 = std::time::Instant::now();
 -    let mut render_stats = String::new();
 -    let mut k = 0;
 -    while k < n && !o.renders.is_empty() {
@@ -41,5 +41,5 @@
 -    }
 +    let render_stats = frames::run(&mut it, &src, o, n, fps, &mut written)?;
      let spent = spent + rl(t1.elapsed().as_secs_f64());
-     let sc = &it.scene;
      let total = (spent * 1000.0).0;
+     if o.quiet {

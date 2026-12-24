@@ -4226,42 +4226,28 @@ pub fn render(sc: &Scene, parts: &Vec<&Mesh>, clock: &(dyn Fn() -> Real + Uncond
 /// one ray through every pixel centre: the first mesh hit counts, glass included, with no lens,
 /// shading or transmission. An enabled ground plane can hide a part but is not a part.
 #[inline(never)]
-pub fn visibility(sc: &Scene) -> Visibility {
+pub fn visibility(sc: &Scene, include_helpers: bool, held: &Held) -> Visibility {
     let rs = &sc.render;
     let w = if rs.width < 8 { 8 } else { rs.width };
     let h = if rs.height < 8 { 8 } else { rs.height };
     let n = sc.parts.len();
-    // Render only the parts a render shows; if none are shown, all are.
-    let mut show = filled(n, false);
-    let mut any = false;
-    let mut i = 0;
-    while i < n {
-        if sc.shown(&sc.parts[i].0) {
-            (*show.at_mut(i)) = true;
-            any = true;
-        }
-        i = i.up();
-    }
-    if !any {
-        i = 0;
-        while i < n {
-            (*show.at_mut(i)) = true;
-            i = i.up();
-        }
-    }
+    // As in render_image, show all parts if none are marked for display.
+    let first = if include_helpers { None } else { sc.parts.iter().position(|p| sc.shown(&p.0)) };
     let mut tris: Vec<Tri> = Vec::new();
     let mut attrs: Vec<TriAttr> = Vec::new();
     let mut lo = V3::splat(rl(1e300));
     let mut hi = V3::splat(rl(-1e300));
-    i = 0;
+    let mut i = first.unwrap_or(0);
     while i < n {
-        if (*show.at(i)) {
+        if first.is_none() || first == Some(i) || sc.shown(&sc.parts[i].0) {
             let m = &sc.parts[i].1;
             add_tris(&shade(m), i.u32(), u32::MAX, &mut tris, &mut attrs, &mut lo, &mut hi);
         }
         i = i.up();
     }
-    if tris.is_empty() {
+    if held.hi.x >= held.lo.x {
+        (lo, hi) = (held.lo, held.hi);
+    } else if tris.is_empty() {
         lo = V3::splat(rl(-1.0));
         hi = V3::splat(rl(1.0));
     }
@@ -4285,7 +4271,9 @@ pub fn visibility(sc: &Scene) -> Visibility {
                     if d.z.abs() > rl(1e-12) {
                         let tg = (gz - o.z) / d.z;
                         if tg > rl(1e-7) && tg < hit.t * rl(1.0 + 1e-7) {
-                            seen = false;
+                            // At contact a front face hides the ground, as in intersect_scene.
+                            let tri = bvh.tris.at(hit.tri);
+                            seen = tg >= hit.t * (1.0 - 1e-7) && tri.e1.cross(tri.e2).norm_in().dot(d) < rl(0.0);
                         }
                     }
                 }
@@ -4308,7 +4296,6 @@ pub fn visibility(sc: &Scene) -> Visibility {
         let _ = bbox.push_within_capacity(if f.0 > 0 { Some(f.1) } else { None });
     }
     discard(found);
-    discard(show);
     Visibility { w, h, pixels, bbox }
 }
 
