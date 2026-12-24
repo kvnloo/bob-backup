@@ -1531,18 +1531,6 @@ impl BitWriter {
     }
 }
 
-fn lit(w: &mut BitWriter, v: u32) {
-    if v < 144 {
-        w.put_rev(0x30 + v, 8);
-    } else if v < 256 {
-        w.put_rev(0x190 + v - 144, 9);
-    } else if v < 280 {
-        w.put_rev(v - 256, 7);
-    } else {
-        w.put_rev(0xC0.plus(v).minus(280), 8);
-    }
-}
-
 pub const LBASE: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
 pub const DBASE: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
 
@@ -1554,11 +1542,11 @@ pub fn extra(i: usize, per: usize) -> usize {
 #[inline(never)]
 pub fn deflate(data: &[u8]) -> Vec<u8> {
     let mut w = BitWriter { out: room(data.len() / 4 + 64), acc: 0, n: 0 };
-    w.put(1, 1); // final block
-    w.put(1, 2); // fixed Huffman
+    w.put(3, 3); // final block, fixed Huffman
     const HB: usize = 15;
     let mut head = filled(1 << HB, usize::MAX);
-    let mut prev = filled(data.len(), usize::MAX);
+    // Search before inserting, so even a match exactly one window back is still live.
+    let mut prev = filled(data.len().min(32768), usize::MAX);
     let n = data.len();
     let mut i = 0;
     while i < n {
@@ -1581,49 +1569,50 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
                         break;
                     }
                 }
-                cand = (*prev.at(cand));
+                cand = (*prev.at(cand & 32767));
                 chain += 1;
             }
-            (*prev.at_mut(i)) = (*head.at(h));
+            (*prev.at_mut(i & 32767)) = (*head.at(h));
             (*head.at_mut(h)) = i;
         }
         if best_len >= 3 {
-            let mut li = 0;
-            while li < 28 && LBASE[li + 1] as u32 <= best_len.u32() {
-                li += 1;
-            }
-            lit(&mut w, 257.plus(li.u32()));
-            let bits = extra(li, 4).u32();
-            if bits > 0 {
-                w.put(best_len.u32().minus(*LBASE.at(li) as u32), bits);
-            }
-            let mut di = 0;
-            while di < 29 && DBASE[di + 1] as u32 <= best_d.u32() {
-                di += 1;
-            }
-            w.put_rev(di.u32(), 5);
-            let bits = extra(di, 2).u32();
-            if bits > 0 {
-                w.put(best_d.u32().minus(*DBASE.at(di) as u32), bits);
-            }
+            // After the first eight lengths, each extra bit covers four codes.
+            let l = best_len.u32().minus(3);
+            let extra = 29u32.saturating_sub(l.leading_zeros());
+            let li = if l == 255 { 28 } else { extra.times(4).plus(l.rsh(extra)) };
+            let (prefix, width) = if li < 23 {
+                (rev32(li.up()) >> 25, 7u32)
+            } else {
+                (rev32(0xC0.plus(li).minus(23)) >> 24, 8u32)
+            };
+            let extra = if li == 28 { 0 } else { extra };
+            let length = prefix | (l & 1u32.lsh(extra).minus(1)).lsh(width);
+            let width = width.plus(extra);
+            // Distances have two codes per extra bit. A whole match fits in 31 bits.
+            let d = best_d.u32().minus(1);
+            let bits = 30u32.saturating_sub(d.leading_zeros());
+            let code = bits.times(2).plus(d.rsh(bits));
+            let distance = (rev32(code) >> 27) | ((d & 1u32.lsh(bits).minus(1)) << 5);
+            w.put(length | distance.lsh(width), width.plus(bits).plus(5));
             // Index the skipped positions.
             let mut k = i + 1;
             while k < i.plus(best_len) {
                 if k.plus(3) <= n {
                     let h = ((((*data.at(k)) as usize) << 10) ^ (((*data.at(k.plus(1))) as usize) << 5) ^ ((*data.at(k.plus(2))) as usize)) & ((1 << HB) - 1);
-                    (*prev.at_mut(k)) = (*head.at(h));
+                    (*prev.at_mut(k & 32767)) = (*head.at(h));
                     (*head.at_mut(h)) = k;
                 }
                 k = k.plus(1);
             }
             i = i.plus(best_len);
         } else {
-            lit(&mut w, data[i] as u32);
+            let v = data[i] as u32;
+            if v < 144 { w.put_rev(0x30 + v, 8); } else { w.put_rev(0x190 + v - 144, 9); }
             i += 1;
         }
     }
     discard(prev);
-    lit(&mut w, 256);
+    w.put(0, 7); // end of block
     w.flush();
     w.out
 }
@@ -1632,10 +1621,14 @@ pub fn deflate(data: &[u8]) -> Vec<u8> {
 pub fn adler(data: &[u8]) -> u32 {
     let mut a = 1u32;
     let mut b = 0u32;
-    for x in data {
-        calm();
-        a = (a.plus(*x as u32)) % 65521;
-        b = (b.plus(a)) % 65521;
+    // At most 5552 bytes of 255 fit before the running sums can overflow u32.
+    for block in data.chunks(5552) {
+        for x in block {
+            a = a.wrapping_add(*x as u32);
+            b = b.wrapping_add(a);
+        }
+        a %= 65521;
+        b %= 65521;
     }
     (b << 16) | a
 }
