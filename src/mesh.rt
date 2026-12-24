@@ -2403,7 +2403,7 @@ pub fn report(m: &Mesh) -> Report {
             open_at = tv.at((key >> 32) as usize).lerp(*tv.at((key & 0xffff_ffff) as usize), rl(0.5));
         }
     }
-    let mut parent = shells_of(tris.as_flattened(), nverts);
+    let parent = shells_of(tris.as_flattened(), nverts);
     let mut used = filled(nverts, false);
     for t in &tris {
         (*used.at_mut((*t.at(0)) as usize)) = true;
@@ -2416,7 +2416,7 @@ pub fn report(m: &Mesh) -> Report {
     while i < nverts {
         if (*used.at(i)) {
             nv = nv.plus(1);
-            if root(&mut parent, i) == i {
+            if *parent.at(i) == i {
                 shells = shells.plus(1);
             }
         }
@@ -2458,7 +2458,7 @@ pub fn shells(m: &Mesh) -> usize {
     let mut n = 0;
     let mut i = 0;
     while i < p.len() {
-        if *used.at(i) && root(&mut p, i) == i {
+        if *used.at(i) && *p.at(i) == i {
             n = n.plus(1);
         }
         i += 1;
