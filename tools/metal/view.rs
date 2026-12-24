@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 extern "C" {
     fn view_main(title: *const c_char);
-    fn view_present(rgba: *const u8, w: usize, h: usize);
+    fn view_present(rgb: *const u8, w: usize, h: usize);
     fn view_status(text: *const c_char, error: i32);
 }
 
@@ -578,12 +578,9 @@ fn render_view(it: &mut Interp, o: &Opts, orb: Orbit, ground: Option<f64>, w: us
 }
 
 fn present(rgb: &[u8], w: usize, h: usize) {
-    let mut rgba = Vec::with_capacity(w * h * 4);
-    for p in rgb.chunks_exact(3) {
-        rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
-    }
+    assert_eq!(rgb.len(), w * h * 3);
     // SAFETY: View.m copies the pixels before returning.
-    unsafe { view_present(rgba.as_ptr(), w, h) };
+    unsafe { view_present(rgb.as_ptr(), w, h) };
 }
 
 /// Adaptive quality. While moving, resolution (a linear fraction of the window) and samples adapt
@@ -610,11 +607,39 @@ impl Quality {
             self.scale = (self.scale * f).clamp(0.15, 1.0);
         }
     }
+    fn average(&mut self, rgb: &mut [u8], spp: usize) {
+        if self.sum.len() != rgb.len() {
+            self.restart();
+            self.sum.extend(rgb.iter().map(|&v| v as f32));
+        } else {
+            let (a, b) = (self.spp_done as f32, spp as f32);
+            for (acc, v) in self.sum.iter_mut().zip(rgb) {
+                *acc = (*acc * a + *v as f32 * b) / (a + b);
+                *v = (*acc + 0.5) as u8;
+            }
+        }
+        self.passes += 1;
+        self.spp_done += spp;
+    }
     fn restart(&mut self) {
         self.sum.clear();
         self.passes = 0;
         self.spp_done = 0;
     }
+}
+
+#[test]
+fn preview_keeps_unrounded_sample_weights() {
+    let mut q = Quality { scale: 1.0, moving_spp: 1, ms_per_spp: None, sum: Vec::new(), size: (1, 1), passes: 0, spp_done: 0 };
+    q.average(&mut [0, 3, 255], 1);
+    let mut rgb = [1, 0, 0];
+    q.average(&mut rgb, 2);
+    assert_eq!(rgb, [1, 1, 85]);
+    q.average(&mut [0; 3], 1);
+    assert_eq!(q.sum[0], 0.5);
+    q.restart();
+    q.average(&mut rgb, 1);
+    assert_eq!(q.sum, [1.0, 1.0, 85.0]);
 }
 
 fn render_loop(path: PathBuf, o: Opts) {
@@ -710,22 +735,11 @@ fn render_loop(path: PathBuf, o: Opts) {
                 let spp = q.ms_per_spp.map_or(1, |m| (PASS_MS / m).floor() as usize).clamp(1, 64).min(target_spp - q.spp_done);
                 let t0 = Instant::now();
                 match render_view(it, &o, orb, ground, width, height, spp, 1 + q.passes as u64) {
-                    Ok(img) => {
+                    Ok(mut img) => {
                         let ms = t0.elapsed().as_secs_f64() * 1000.0 / spp as f64;
                         q.ms_per_spp = Some(q.ms_per_spp.map_or(ms, |m| m * 0.5 + ms * 0.5));
-                        if q.sum.len() != img.rgb.len() {
-                            q.restart();
-                            q.sum = vec![0.0; img.rgb.len()];
-                        }
-                        // Average weighted by samples; each pass is already denoised.
-                        let (a, b) = (q.spp_done as f32, spp as f32);
-                        for (acc, &v) in q.sum.iter_mut().zip(&img.rgb) {
-                            *acc = (*acc * a + v as f32 * b) / (a + b);
-                        }
-                        q.passes += 1;
-                        q.spp_done += spp;
-                        let rgb: Vec<u8> = q.sum.iter().map(|v| (v + 0.5) as u8).collect();
-                        present(&rgb, img.w, img.h);
+                        q.average(&mut img.rgb, spp);
+                        present(&img.rgb, img.w, img.h);
                     }
                     Err(err) => {
                         status(&format!("{name}\nrender: {err}"), true);

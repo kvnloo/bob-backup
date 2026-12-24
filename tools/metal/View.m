@@ -69,12 +69,12 @@ static unsigned int mods(NSEvent *e) {
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { return YES; }
 @end
 
-void view_present(const unsigned char *rgba, size_t w, size_t h) {
-    CFDataRef data = CFDataCreate(NULL, rgba, (CFIndex)(w * h * 4));
+void view_present(const unsigned char *rgb, size_t w, size_t h) {
+    CFDataRef data = CFDataCreate(NULL, rgb, (CFIndex)(w * h * 3));
     dispatch_async(dispatch_get_main_queue(), ^{
         CGDataProviderRef prov = CGDataProviderCreateWithCFData(data);
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        CGImageRef img = CGImageCreate(w, h, 8, 32, w * 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast,
+        CGImageRef img = CGImageCreate(w, h, 8, 24, w * 3, cs, (CGBitmapInfo)kCGImageAlphaNone,
                                        prov, NULL, false, kCGRenderingIntentDefault);
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
