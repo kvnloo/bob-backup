@@ -88,13 +88,19 @@ inline float4 mat_voronoi(float3 p, constant Lattice *base, float step = 0.0f) {
     long3 cell = long3(clamp(floor(p), -4.6e18f, 4.6e18f));
     long3 origin = base ? long3(base->cell.xyz) : long3(0);
     float4 best2 = 1.0f;
-    for (int x = -1; x <= 1; ++x) {
-        for (int y = -1; y <= 1; ++y) {
-            for (int z = -1; z <= 1; ++z) {
+    // Step the three hash products along each axis instead of multiplying at every cell.
+    ulong3 first = ulong3(cell + origin) - 1ul;
+    ulong3 hx = HASH_STRIDE * first.x, hy = HASH_STRIDE * first.y, hz = HASH_STRIDE * first.z;
+    hx.z += 7ul * HASH_STRIDE.z;
+    hy.z += 13ul * HASH_STRIDE.z;
+    for (int x = -1; x <= 1; ++x, hx += HASH_STRIDE) {
+        ulong3 b = hy;
+        for (int y = -1; y <= 1; ++y, b += HASH_STRIDE) {
+            ulong3 c = hz;
+            for (int z = -1; z <= 1; ++z, c += HASH_STRIDE) {
                 long3 relative = cell + long3(x, y, z);
-                long3 c = relative + origin;
-                float3 jitter = float3(mat_hash(c.x, c.y, c.z),
-                    mat_hash(c.y, c.z, c.x + 7), mat_hash(c.z, c.x, c.y + 13));
+                float3 jitter = float3(mat_mix(hx.x ^ b.y ^ c.z),
+                    mat_mix(b.x ^ c.y ^ hx.z), mat_mix(c.x ^ hx.y ^ b.z));
                 float3 d = (float3(relative) - p) + jitter;
                 best2.w = min(best2.w, dot(d, d));
                 if (bump) {
