@@ -43,6 +43,12 @@ class Compat(unittest.TestCase):
             native.windows(work)
             self.assertIn("crate::host::args()", (work / "cli.rs").read_text(encoding="utf-8"))
 
+    def test_checksum_hooks(self):
+        source = (ROOT / "src/export.rt").read_text()
+        convert("export", source.replace("fn ", "fn  "))
+        with self.assertRaises(ValueError):
+            convert("export", source.replace("crc_table", "crc"))
+
     def test_dispatch_preserves_bob_expressions(self):
         source = (ROOT / "src" / "render.rt").read_text()
         source = source.replace("held: &mut Held)", "held: &mut Held,\n)")

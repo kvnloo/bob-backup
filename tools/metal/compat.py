@@ -91,6 +91,15 @@ def convert(name: str, source: str, *, backend="metal") -> str:
         edit("mod at;", "mod kernel;\nmod elementary;\nmod at;")
     elif name in ("mesh", "export"):
         edit("kernel::", "crate::kernel::")
+        if name == "export" and backend == "metal":
+            for fn in ("crc_table", "crc", "adler"):
+                sub(rf"^((?:pub\s+)?fn\s+){fn}(?=\s*\()", rf"\1bob_{fn}")
+            source += """
+#[path = "render/checksum.rs"]
+mod checksum;
+use checksum::{crc, crc_table};
+pub use checksum::adler;
+"""
     elif name == "cli":
         # Rattle's write-failure handler takes a message and a source location.
         edit("core::panicking::abort_at(", "write_failed(", 2)
