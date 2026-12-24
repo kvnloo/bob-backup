@@ -166,6 +166,18 @@ fn light(l: &RLight) -> [F4; 7] {
     ]
 }
 
+#[test]
+fn denoiser_keeps_uniform_red_at_the_right_edge() {
+    for w in 8..16 {
+        let mut row = vec![0.0; 12 * w + 8];
+        row[..w].fill(1.0);
+        row[3 * w..4 * w].fill(1.0); // High variance admits even dissimilar taps.
+        let rows = vec![row];
+        let out = super::denoise_band(&rows, 0, &rows, w, 1, 0, 1);
+        assert!(out[0][..w].iter().all(|&r| (r - 1.0).abs() < 1e-6));
+    }
+}
+
 // Avoid silently turning a small object at a large world offset into a line. One that only comes out
 // flat was thin already, as a plate turned by a hair, and looks the same.
 pub(super) fn check_bounds(lo: V3, hi: V3) -> Result<(), String> {

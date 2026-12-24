@@ -4724,6 +4724,11 @@ fn denoise_band(cur: &Rows, base: usize, t: &Rows, w: usize, h: usize, y0: usize
                     let f = most(one - f32x8::splat(0.25) * most(s, m), zero);
                     let f = f * f;
                     g = f * f * ky;
+                    // A partial tap can read into the next plane at the right edge.
+                    if x.plus(8) > hi && hi < w {
+                        let lane = f32x8::from_array([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+                        g = lane.simd_lt(f32x8::splat(rl(hi.minus(x).f64_in()).to_f32())).select(g, zero);
+                    }
                 }
                 let c = load3(q, base.plus(j), w);
                 let mut o = row.plus(x);
