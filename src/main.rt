@@ -64,6 +64,7 @@ mod real;
 mod render;
 mod rig;
 mod text;
+mod unwrap;
 mod uv;
 
 #[unconfined]

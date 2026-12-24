@@ -3058,7 +3058,7 @@ impl Interp {
         if let Some(m) = self.part_op(name, a)? {
             return Ok(mesh_val(m));
         }
-        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo snow rain fog wind");
+        let k = which(name, "add union cut subtract difference intersect pivot smooth flat units unit group join inst instance del remove section clearance volume bbox print light lamp sun camera world sky render settings ground floor photo unwrap snow rain fog wind");
         // All but the booleans and join() may change more than a part.
         self.timed = self.timed || k > 5 && k != 12;
         match k {
@@ -3162,6 +3162,17 @@ impl Interp {
                 }
                 let mut m = a.base(w!("part"))?;
                 m.smooth = rl(-1.0);
+                Ok(mesh_val(m))
+            }
+            /* unwrap */ 33 => {
+                let mut m = a.base(w!("part"))?;
+                let angle = a.num(1, w!("angle"), rl(45.0));
+                let margin = a.num(2, w!("margin"), rl(0.01));
+                if !angle.is_finite() || !margin.is_finite() || margin < rl(0.0) || angle < rl(0.0) || angle > rl(180.0) {
+                    return Err(st("unwrap: angle is 0 to 180 degrees, and margin 0 or more"));
+                }
+                let uvs = crate::unwrap::unwrap(&m, angle, margin)?;
+                m.mat.set(None, uvs);
                 Ok(mesh_val(m))
             }
             /* units unit */ 9 | 10 => {

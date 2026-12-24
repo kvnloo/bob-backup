@@ -194,7 +194,7 @@ More scenes are in [examples/](examples).
   (wood and floor planks, marble, brick, noise, voronoi, water ripples, wear and dirt, and more)
   and photo textures, HDR or PNG: colour, roughness, normal and bump maps on a loaded OBJ by its own
   UVs, through cuts, joins and poses and into the GLB, or boxed onto any mesh with none
-  (`tools/totex.py` converts photos).
+  (and `unwrap()` makes real UVs for any part; `tools/totex.py` converts photos).
 - **Fur and grass:** `part | fur(length=, density=, curl=)` grows strands when the picture is made: coats, grass,
   carpet or plush. They follow poses and bend in the `wind()`. GLB, STL and OBJ files leave the strands out.
 - **Weather:** `snow()`, `rain()` (it wets what faces up, with puddles) and `fog()` in real sizes and speeds,
@@ -239,9 +239,9 @@ looping GIF, `clip.y4m` a video (`ffmpeg -i clip.y4m clip.mp4`) and `f.png` numb
 ## Using Bob's files in other tools
 
 - **Blender, three.js, Unity, Unreal, Godot:** use GLB. It carries meshes, PBR materials, lights
-  and the camera. In Blender: File > Import > glTF. The GLB has no UVs (Bob boxes textures on in
-  world space); for an engine that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds them
-  with the same box projection.
+  and the camera. In Blender: File > Import > glTF. The GLB has UVs only where a part had them (an
+  OBJ's own, or made by `unwrap()`; Bob otherwise boxes textures on in world space); for an engine
+  that needs them, `python3 tools/glb_uv.py in.glb out.glb` adds box-projected ones.
   `python3 tools/glb_shapes.py` makes blendshapes (morph targets), such as a blink or a smile, from
   versions of one model ([how](docs/FAQ.md)).
 - **3D printing and slicers:** use 3MF or STL. `bob eval --scene --out model.3mf part.pipe` keeps each

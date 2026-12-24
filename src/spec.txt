@@ -11,7 +11,8 @@ Ops: add(b,at=) cut(b,at=) intersect(b) (or a+b a-b a*b) mirror(x|y|z) (keeps th
  move(x,y,z) rot(rx,ry,rz,origin=) scale(s|sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
  bevel(vertical|horizontal|top_rim|bottom_rim|outer_rim|rim|convex|all,w,segs=1) (segs=1 chamfers) fillet(same,segs=4)
  shell(t,open_top=true) offset(t) subsurf(levels) smooth(angle=35) flat() units("mm") del("name")
- More: solidify gear thread text3d loft sheet bezier nurbs deform inst group pivot join inset bisect remesh decimate (sculta); terrain (scene); volume bbox section clearance print (cli)
+ More: solidify gear thread text3d loft sheet bezier nurbs deform inst group pivot join inset bisect remesh decimate unwrap (sculta); terrain (scene); volume bbox section clearance print (cli)
+ unwrap(angle=45, margin=0.01): UVs for any part - seams where the surface turns more than angle degrees (0 to 180), each piece laid flat by its shape and packed into the unit square, margin apart (the exact gap); texture= then follows them
 Look: mat("preset"|color=(r,g,b),metallic=,roughness=), presets:
  steel brushed_steel chrome aluminum gold brass copper glass water plastic rubber ceramic wood walnut marble concrete fabric neon leather skin brick clay leaf; colours in names count: red_plastic
  light("area"|"point"|"spot"|"sun",at=,look=|dir=,power=W,size=) camera(at,look,fov=40) render(size=(w,h),spp=32)
