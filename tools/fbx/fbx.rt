@@ -169,7 +169,7 @@ fn texture(f: &mut File, im: &Img, color: bool) -> u64 {
             pixels.put(export::level(x, color));
         }
     }
-    let png = export::png(im.w, im.h, 3, &pixels);
+    let png = export::png(im.w, im.h, &pixels, &[]);
     let mut hash = 0u64;
     for b in &png {
         hash = (hash ^ *b as u64).wrapping_mul(1099511628211);

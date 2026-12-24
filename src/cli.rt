@@ -791,23 +791,7 @@ fn write_frame(img: render::Image, o: &Opts, k: usize, n: usize, fps: usize, wri
             if n > 1 {
                 f = numbered(path, k);
             }
-            if img.a.is_empty() {
-                export::png(w, h, 3, px)
-            } else {
-                // Transparent: RGBA with straight (unpremultiplied) alpha.
-                let mut q: Vec<u8> = room(img.a.len().times(4));
-                let mut i = 0;
-                while i < img.a.len() {
-                    let mut k = 0;
-                    while k < 3 {
-                        q.put((*px.at(i.times(3).plus(k))));
-                        k = k.up();
-                    }
-                    q.put((*img.a.at(i)));
-                    i = i.up();
-                }
-                export::png(w, h, 4, &q)
-            }
+            export::png(w, h, px, &img.a)
         };
         // A video grows a frame at a time; a picture is a file of its own.
         let own = !is(&f, path);

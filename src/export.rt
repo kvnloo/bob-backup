@@ -489,7 +489,7 @@ pub fn zip(files: &str, small: bool) -> Vec<u8> {
         i = b.up();
         // Data that is not packed starts at a multiple of 64 bytes, as USDZ wants it.
         let pad = if small { 0 } else { 98usize.minus(out.len().plus(name.len()) & 63) & 63 | 64 };
-        let packed = if small { deflate(data) } else { Vec::new() };
+        let packed = if small { deflate(data, room(data.len() / 4 + 64)) } else { Vec::new() };
         let z: &[u8] = if small { &packed } else { data };
         let (at, from) = (out.len().u32(), dir.len());
         add(&mut dir, b"PK\x01\x02\x14\0\x14\0\0\0");
@@ -700,13 +700,19 @@ fn level(x: Real, light: bool) -> u8 {
 /// roughness in green (metallicFactor counts for blue at its full), or as it is.
 #[inline(never)]
 fn picture(im: &Img, k: u32, bin: &mut Vec<u8>) {
-    let mut px: Vec<u8> = Vec::new();
-    for i in 0..im.w.times(im.h).times(3) {
-        let c = im.px.at(i / 3);
-        let x = if k != 1 { c.axis(i % 3) } else if i % 3 == 1 { c.lum() } else { rl(1.0) };
-        px.put(level(x, k == 0));
+    let mut raw = room(im.w.times(3).plus(1).times(im.h));
+    for y in 0..im.h {
+        raw.put(1);
+        let mut left = [0; 3];
+        let start = y.times(im.w);
+        for c in im.px.span(start, start.plus(im.w)) {
+            let rgb = if k == 1 { [255, level(c.lum(), false), 255] } else {
+                [level(c.x, k == 0), level(c.y, k == 0), level(c.z, k == 0)]
+            };
+            sub_rgb(&mut raw, &mut left, rgb);
+        }
     }
-    add(bin, &png(im.w, im.h, 3, &px));
+    *bin = png_data(im.w, im.h, false, raw, std::mem::take(bin));
 }
 
 /// glTF 2.0 binary, Y-up as the spec requires (our Z-up is rotated).
@@ -1540,8 +1546,8 @@ pub fn extra(i: usize, per: usize) -> usize {
 }
 
 #[inline(never)]
-pub fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut w = BitWriter { out: room(data.len() / 4 + 64), acc: 0, n: 0 };
+fn deflate(data: &[u8], out: Vec<u8>) -> Vec<u8> {
+    let mut w = BitWriter { out, acc: 0, n: 0 };
     w.put(3, 3); // final block, fixed Huffman
     const HB: usize = 15;
     let mut head = filled(1 << HB, usize::MAX);
@@ -1633,50 +1639,61 @@ pub fn adler(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// RGB or RGBA 8-bit PNG.
-pub fn png(w: usize, h: usize, channels: usize, px: &Vec<u8>) -> Vec<u8> {
-    let mut raw: Vec<u8> = room((w.times(channels).plus(1)).times(h));
-    let stride = w.times(channels);
-    let mut y = 0;
-    while y < h {
-        // Paeth filter is usually best for renders; use Sub for speed and size.
+/// PNG Sub filter. Each row starts with a black pixel to its left.
+fn sub_rgb(raw: &mut Vec<u8>, left: &mut [u8; 3], rgb: [u8; 3]) {
+    raw.extend_from_slice(&[rgb[0].wrapping_sub(left[0]), rgb[1].wrapping_sub(left[1]), rgb[2].wrapping_sub(left[2])]);
+    *left = rgb;
+}
+
+/// Interleave straight alpha while filtering, without a second copy of the picture.
+pub fn png(w: usize, h: usize, px: &Vec<u8>, alpha: &[u8]) -> Vec<u8> {
+    let clear = !alpha.is_empty();
+    let stride = w.times(3);
+    let mut raw = room(stride.plus(if clear { w } else { 0 }).plus(1).times(h));
+    for y in 0..h {
         raw.put(1);
-        let row = px.span(y.times(stride), (y.plus(1)).times(stride));
-        let mut x = 0;
-        while x < stride {
-            let left = if x >= channels { (*row.at(x - channels)) } else { 0 };
-            raw.put((*row.at(x)).wrapping_sub(left));
-            x += 1;
+        let mut left = [0; 3];
+        let mut prev = 0;
+        let start = y.times(stride);
+        for (x, p) in px.span(start, start.plus(stride)).chunks(3).enumerate() {
+            sub_rgb(&mut raw, &mut left, [*p.at(0), *p.at(1), *p.at(2)]);
+            if clear {
+                let a = *alpha.at(y.times(w).plus(x));
+                raw.put(a.wrapping_sub(prev));
+                prev = a;
+            }
         }
-        y += 1;
     }
-    let mut z = vec![0x78, 0x01];
-    add(&mut z, &deflate(&raw));
-    push_be(&mut z, adler(&raw));
-    discard(raw);
+    let out = room(raw.len() / 4 + 128);
+    png_data(w, h, clear, raw, out)
+}
+
+fn png_data(w: usize, h: usize, clear: bool, raw: Vec<u8>, mut out: Vec<u8>) -> Vec<u8> {
     let t = crc_table();
-    let mut out: Vec<u8> = vec![137, 80, 78, 71, 13, 10, 26, 10];
-    let mut ihdr = Vec::new();
-    add(&mut ihdr, b"IHDR");
-    push_be(&mut ihdr, w.u32());
-    push_be(&mut ihdr, h.u32());
-    ihdr.put(8);
-    ihdr.put(if channels == 4 { 6 } else { 2 });
-    ihdr.put(0);
-    ihdr.put(0);
-    ihdr.put(0);
-    for chunk in [ihdr, {
-        let mut d = Vec::new();
-        add(&mut d, b"IDAT");
-        add(&mut d, &z);
-        d
-    }, b"IEND".to_vec()] {
-        push_be(&mut out, (chunk.len().minus(4)).u32());
-        let c = crc(&t, &chunk);
-        add(&mut out, &chunk);
-        push_be(&mut out, c);
+    add(&mut out, b"\x89PNG\r\n\x1a\n");
+    push_be(&mut out, 13);
+    let header = out.len();
+    add(&mut out, b"IHDR");
+    push_be(&mut out, w.u32());
+    push_be(&mut out, h.u32());
+    add(&mut out, &[8, if clear { 6 } else { 2 }, 0, 0, 0]);
+    let c = crc(&t, out.span(header, out.len()));
+    push_be(&mut out, c);
+    // Compress directly into the PNG, filling in the chunk length afterwards.
+    let at = out.len();
+    add(&mut out, b"\0\0\0\0IDAT\x78\x01");
+    out = deflate(&raw, out);
+    push_be(&mut out, adler(&raw));
+    discard(raw);
+    let len = out.len().minus(at).minus(8).u32();
+    if let Some(size) = out.get_mut(at..at.plus(4)) {
+        size.copy_from_slice(&len.to_be_bytes());
     }
-    discard(z);
+    let c = crc(&t, out.span(at.plus(4), out.len()));
+    push_be(&mut out, c);
+    push_be(&mut out, 0);
+    add(&mut out, b"IEND");
+    push_be(&mut out, crc(&t, b"IEND"));
     discard(t);
     out
 }
