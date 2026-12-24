@@ -271,6 +271,7 @@ def main():
         print(line, flush=True)
         # Allow isolated ray-hit differences from FP32 while bounding broad and localized errors.
         check(mae < 2 and db > 33, f"{scene}: CPU/Metal image mismatch")
+        return mae
 
     with tempfile.TemporaryDirectory(prefix="bob-metal-") as directory:
         tmp = Path(directory)
@@ -293,7 +294,7 @@ def main():
         def fixture(name, size, spp, source):
             scene = tmp / f"{name}.pipe"
             scene.write_text(source)
-            compare(scene, size, spp)
+            return compare(scene, size, spp)
 
         compare(SPHERES, "480x270", 16, repeat=True)
         # Manual exposure skips metering, but photo autofocus still traces CPU rays.
@@ -340,7 +341,7 @@ render(threads=1,ground=false,bounces=1,denoise=false,bloom=0,exposure=1)
         # One bounce against a black world isolates direct lighting.
         def direct(name, camera, *objects, ground=False, size="32x20", spp=4):
             options = "" if ground else "ground=false,"
-            fixture(name, size, spp, "\n".join((
+            return fixture(name, size, spp, "\n".join((
                 *objects, "world(color=(0,0,0))", f"camera({camera})",
                 f"render(threads=1,{options}bounces=1,bloom=0,denoise=false)",
             )))
@@ -514,12 +515,13 @@ render(threads=1,ground=false,bounces=1,bloom=0,denoise=false)
             # Nearly vertical, where Bob falls back to the world X axis for camera right.
             ("lens_ripple", "21x15", "(1048576.0000009,-1048576,1),(1048576,-1048576,0),fov=65,aperture=0.1,focus=1"),
         ]:
-            direct(name, camera,
+            mae = direct(name, camera,
                 'marker = box(1,1,1,at=(4,4,0.5))',
                 'ground(shader="ripple",scale=7.300001,color=(1,0.2,0),bump=1)',
                 'sun((1,0.2,-0.25),angle=0,strength=3)',
                 ground=True, size=size,
             )
+            check(mae < 0.1, f"{name}: distant ripple drift")
 
         # A front face hides the ground on either side of the contact tolerance.
         for microns in (8, 12):

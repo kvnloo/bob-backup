@@ -375,17 +375,22 @@ inline float4 ripple_lens(constant Ground &ground, uint2 disk, float tilt) {
     float dx = fma(turns, M_PI_F, -x) - turns * 8.742278e-8f
              + float(disk.y & 15u) * (M_PI_F * 0x1p-31f);
     float t = x*x;
-    float sinMinusX = dx + x*t*(-1.0f/6 + t*(1.0f/120 - t*(1.0f/5040)));
-    float cosMinusOne = t*(-0.5f + t*(1.0f/24 - t*(1.0f/720))) - x*dx;
+    // Rotate by the quadratic cosine term separately so its rounding error
+    // does not move the ripple pattern when multiplied by a distant anchor.
+    float halfT = -0.5f*t;
+    float sinMinusX = dx*(1.0f+halfT) + x*t*(-1.0f/6 + t*(1.0f/120 - t*(1.0f/5040)));
+    float cosTail = -0.5f*fma(x,x,-t) - x*dx + t*t*(1.0f/24 - t*(1.0f/720 - t*(1.0f/40320)));
     float area = uniform01(disk.x);
     float tail = float(as_type<int>(disk.x - uint(area * 0x1p32f))) * 0x1p-32f;
     float r = sqrt(area);
     if (sector & 8u) r = -r;
     float dr = area > 0 ? 0.5f * (fma(-r, r, area) + tail) / r : 0;
-    float2 dir = fma(b.xy, float2(x), a.xy);
-    float2 diff = dir - a.xy;
-    float2 correction = (a.xy - (dir - diff)) + fma(b.xy, float2(x), -diff);
-    correction += a.zw + b.zw*x + a.xy*cosMinusOne + b.xy*sinMinusX;
+    float2 linear = fma(b.xy, float2(x), a.xy);
+    float2 diff = linear - a.xy;
+    float2 correction = (a.xy - (linear - diff)) + fma(b.xy, float2(x), -diff);
+    float2 dir = fma(a.xy, float2(halfT), linear);
+    correction += fma(a.xy, float2(halfT), linear - dir);
+    correction += a.zw*(1.0f+halfT) + b.zw*x + a.xy*cosTail + b.xy*sinMinusX;
     float2 hi = dir * r;
     float2 lo = fma(dir, float2(r), -hi) + dir*dr + (correction + dir*tilt)*r;
     return float4(hi, lo);
