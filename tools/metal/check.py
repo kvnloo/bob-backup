@@ -303,18 +303,25 @@ render(ground=false,denoise=false,bloom=0,threads=1)
             images.append(rgb(tmp / "cpu.png", "17x11"))
         check(images[0] == images[1] and max(images[0]) > min(images[0]), "lens direction lost at distance")
 
-        # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
+        # 10 spp exercises half-byte ties, 82 crosses the 64-sample batch boundary.
         clear = tmp / "transparent.pipe"
-        for denoise in ("false", "true"):
+        for denoise, spp in (("false", 10), ("false", 82), ("true", 82)):
             clear.write_text(TRANSPARENT + f"render(denoise={denoise})\n")
-            render(clear, "cpu", "109x73", 82)
-            render(clear, "gpu", "109x73", 82, use_default=denoise == "true")
+            render(clear, "cpu", "109x73", spp)
+            render(clear, "gpu", "109x73", spp, use_default=denoise == "true")
             cpu = rgb(tmp / "cpu.png", "109x73", alpha=True)
             gpu = rgb(tmp / "gpu.png", "109x73", alpha=True)
+            if spp == 10:
+                levels = [(255 * i + 5) // 10 for i in range(11)]
+                clear.write_text(TRANSPARENT + "render(denoise=false,shutter=1)\n")
+                render(clear, "cpu", "32x24", spp)
+                for image in (cpu, rgb(tmp / "cpu.png", "32x24", alpha=True)):
+                    coverage = set(image[3::4])
+                    check(coverage.issubset(levels) and coverage.intersection(levels[1::2]), "alpha rounding")
             alpha = gpu[3::4]
             center = len(alpha) // 2
             solid = gpu[4*center:4*center+3]
-            check(not any(gpu[:4]) and alpha[center] == 255 and 128 in alpha, "missing coverage")
+            check(not any(gpu[:4]) and alpha[center] == 255 and any(0 < a < 255 for a in alpha), "missing coverage")
             check(metrics(cpu[3::4], alpha)[0] < 0.01, "incorrect alpha")
             check(all(gpu[4*i:4*i+3] == solid for i, a in enumerate(alpha) if a), "premultiplied edges")
             check(metrics(cpu, gpu)[0] < 0.1, "transparent color mismatch")
