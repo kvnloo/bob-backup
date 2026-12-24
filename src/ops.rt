@@ -9,15 +9,7 @@ use crate::math::*;
 use crate::mesh::*;
 use crate::text::{fail, Fail, st, which};
 
-#[derive(Drop)]
-pub struct EdgeInfo {
-    pub a: u32,
-    pub b: u32,
-    pub n1: V3,
-    pub n2: V3,
-    /// The face with normal n1 runs from a to b (rather than b to a).
-    pub fwd: bool,
-}
+type BevelEdge = (V3, V3, V3, V3);
 
 /// Whether face `f` visits `a` immediately followed by `b`.
 #[inline(never)]
@@ -59,94 +51,89 @@ pub fn face_sides(m: &Mesh) -> Vec<(u32, u32, usize)> {
     out
 }
 
-/// Every manifold edge with its two face normals.
-pub fn edges(m: &Mesh) -> Vec<EdgeInfo> {
-    let list = face_sides(m);
-    let mut normals: Vec<V3> = room(m.faces.len());
+/// Collect the cut, its sharp neighbours and the concave ends in one stable edge order.
+/// When all sharp edges are selected, the cut itself supplies the neighbours.
+fn select_edges(m: &Mesh, sel: &str, lo: V3, hi: V3, tol: Real) -> (Vec<BevelEdge>, Vec<BevelEdge>, Vec<(u32, u32)>) {
+    let mut keys = Vec::new();
+    let mut faces = Vec::new();
+    let mut normals = room(m.faces.len());
     for f in &m.faces {
+        // The low bit records whether the face runs against the sorted edge.
+        let face = normals.len().times(2);
         normals.put(m.face_normal(f));
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i.plus(1) < list.len() {
-        if (*list.at(i)).0 == (*list.at(i.plus(1))).0 && (*list.at(i)).1 == (*list.at(i.plus(1))).1 {
-            out.put(EdgeInfo {
-                a: (*list.at(i)).0,
-                b: (*list.at(i)).1,
-                n1: (*normals.at((*list.at(i)).2)),
-                n2: (*normals.at((*list.at(i.plus(1))).2)),
-                fwd: runs(m.faces.at((*list.at(i)).2), (*list.at(i)).0, (*list.at(i)).1),
-            });
-            i = i.plus(2);
-        } else {
-            i = i.up();
+        let mut i = 0;
+        while i < f.len() {
+            let a = f[i];
+            i += 1;
+            let b = if i == f.len() { f[0] } else { f[i] };
+            keys.put(pkey(a.min(b), a.max(b)));
+            faces.put(if a <= b { face } else { face.up() });
         }
     }
-    discard(list);
-    discard(normals);
-    out
-}
-
-#[inline(never)]
-pub fn is_sharp(e: &EdgeInfo, angle_deg: Real) -> bool {
-    // The margin keeps edges at exactly the threshold angle (e.g. the 30
-    // degree side edges of a 12-segment cylinder) on one side regardless of
-    // rounding, so the selection does not change under rigid motions.
-    e.n1.dot(e.n2) < deg(angle_deg).cos() - 1e-9
-}
-
-/// Selects edges by a semantic name.
-pub fn select_edges(m: &Mesh, sel: &str) -> Vec<(V3, V3, V3, V3)> {
-    let (lo, hi) = m.bbox();
-    // A fixed minimum tolerance can select both rims of a thin plate.
-    let tol = 1e-5 * hi.to(lo);
-    let mut out = Vec::new();
+    let ord = sort_order(&keys);
+    let (mut out, mut sharp, mut hollow) = (Vec::new(), Vec::new(), Vec::new());
     let way = which(sel, "vertical horizontal top_rim top bottom_rim bottom outer_rim rims rim sharp all convex concave");
-    for e in edges(m) {
-        if !is_sharp(&e, rl(30.0)) {
+    // Keep edges exactly at 30 degrees on the same side under rigid motions.
+    let limit = deg(rl(30.0)).cos() - 1e-9;
+    let mut i = 0;
+    while i.plus(1) < ord.len() {
+        let first = *ord.at(i);
+        let key = *keys.at(first);
+        let next = *ord.at(i.plus(1));
+        if key != *keys.at(next) {
+            i = i.up();
             continue;
         }
-        let pa = (*m.verts.at(e.a as usize));
-        let pb = (*m.verts.at(e.b as usize));
-        let d = pb.sub(pa).norm_in();
-        // Sculta counts an edge as vertical up to about 45 degrees from the z axis
-        // (|dz| >= 0.7), so the slanted side edges of a pyramid or frustum qualify.
-        let vertical = d.z.abs() >= rl(0.7 - 1e-9);
-        // And as horizontal within about 11.5 degrees of horizontal (|dz| <= 0.2).
-        let horizontal = d.z.abs() <= rl(0.2);
-        let horiz = d.z.abs() < rl(1e-3);
-        let top = (pa.z - hi.z).abs() < tol && (pb.z - hi.z).abs() < tol;
-        let bottom = (pa.z - lo.z).abs() < tol && (pb.z - lo.z).abs() < tol;
-        // An outer rim edge has one face pointing along +-z and one sideways.
-        let rim = horiz && (e.n1.z.abs() > rl(0.99) || e.n2.z.abs() > rl(0.99));
-        // Convex edges only: the solid's corner points outward.
-        let convex = edge_convex(&e, pa, pb);
+        let mut j = i;
+        i = i.plus(2);
+        let face = *faces.at(first);
+        let n1 = *normals.at(face / 2);
+        let other = *faces.at(next) / 2;
+        let n2 = *normals.at(other);
+        if !(n1.dot(n2) < limit) {
+            continue;
+        }
+        let (a, b) = ((key >> 32) as u32, (key & 0xffff_ffff) as u32);
+        let (pa, pb) = (*m.verts.at(a as usize), *m.verts.at(b as usize));
+        // A face can visit an edge in both directions. Equal keys are in face order.
+        let mut fwd = face & 1 == 0;
+        while !fwd && face / 2 != other && j > 0 {
+            j -= 1;
+            let prev = *ord.at(j);
+            if *keys.at(prev) != key || *faces.at(prev) / 2 != face / 2 {
+                break;
+            }
+            fwd = *faces.at(prev) & 1 == 0;
+        }
+        let c = n1.cross(n2);
+        let convex = c.len() > rl(1e-6) && c.dot(if fwd { pb.sub(pa) } else { pa.sub(pb) }) > rl(0.0);
+        if !convex {
+            hollow.put((a, b));
+        }
+        let edge = (pa, pb, n1, n2);
+        if way == 9 || way == 10 {
+            out.put(edge);
+            continue;
+        }
+        sharp.put(edge);
+        let at = |z: Real| (pa.z - z).abs() < tol && (pb.z - z).abs() < tol;
+        let dz = || pb.sub(pa).norm_in().z.abs();
         let pick = match way {
-            /* vertical */ 0 => vertical && convex,
-            /* horizontal */ 1 => horizontal && convex,
-            /* top_rim top */ 2 | 3 => top && convex,
-            /* bottom_rim bottom */ 4 | 5 => bottom && convex,
-            /* outer_rim rims */ 6 | 7 => (top || bottom) && convex,
-            /* rim */ 8 => rim && convex,
-            /* sharp all */ 9 | 10 => true,
+            /* vertical */ 0 => convex && dz() >= rl(0.7 - 1e-9),
+            /* horizontal */ 1 => convex && dz() <= rl(0.2),
+            /* top_rim top */ 2 | 3 => convex && at(hi.z),
+            /* bottom_rim bottom */ 4 | 5 => convex && at(lo.z),
+            /* outer_rim rims */ 6 | 7 => convex && (at(hi.z) || at(lo.z)),
+            /* rim */ 8 => convex && dz() < rl(1e-3) && (n1.z.abs() > rl(0.99) || n2.z.abs() > rl(0.99)),
             /* convex */ 11 => convex,
             /* concave */ 12 => !convex,
             _ => false,
         };
         if pick {
-            out.put((pa, pb, e.n1, e.n2));
+            out.put(edge);
         }
     }
-    out
-}
-
-fn edge_convex(e: &EdgeInfo, pa: V3, pb: V3) -> bool {
-    // With outward normals and the edge directed as face 1 runs it, the corner points
-    // outward exactly when n1 x n2 points along the edge. (A probe along n1 + n2 is
-    // outside both face planes at every edge, so it cannot tell concave from convex.)
-    let d = if e.fwd { pb.sub(pa) } else { pa.sub(pb) };
-    let c = e.n1.cross(e.n2);
-    c.len() > rl(1e-6) && c.dot(d) > rl(0.0)
+    (out, sharp, hollow)
 }
 
 /// Where p is along a slanted line, on which few different corners of a part fall together.
@@ -263,19 +250,22 @@ fn chain(mut es: Vec<(V3, V3, V3, V3)>, tol: Real) -> Vec<(V3, V3, V3, V3)> {
             i = i.plus(1);
         }
     }
-    let mut out = Vec::new();
+    let mut kept = 0;
     let mut i = 0;
     while i < es.len() {
         if *own.at(i) == i {
-            out.put(*es.at(i));
+            if kept != i {
+                *es.at_mut(kept) = *es.at(i);
+            }
+            kept = kept.up();
         }
         i = i.plus(1);
     }
-    discard(es);
+    es.truncate(kept);
     discard(own);
     discard(near);
     discard(at);
-    out
+    es
 }
 
 /// Whether a face with the normal n is a cap or a wall of a prism along ax.
@@ -317,12 +307,15 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         return m.dup();
     }
     let (lo, hi) = m.bbox();
-    // Use the same scale as select_edges when matching neighbouring endpoints.
+    // A fixed minimum tolerance can select both rims of a thin plate.
     let tol = 1e-5 * hi.to(lo);
     let segs = if segs < 1 { 1 } else { segs };
-    let es = select_edges(m, sel);
-    let foot = if es.is_empty() { None } else { z_foot(m) };
-    if sel == "sharp" && !es.is_empty() {
+    let (es, neighbours, hollow) = select_edges(m, sel, lo, hi, tol);
+    if es.is_empty() {
+        return m.dup();
+    }
+    let foot = z_foot(m);
+    if sel == "sharp" {
         let r = match &foot {
             // A smooth outline with single faces for caps: only the two complete rims are sharp.
             Some((pts, _, z0, z1)) if m.verts.len() == pts.len().times(2) && m.faces.len() == pts.len().plus(2)
@@ -335,6 +328,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
             return o;
         }
     }
+    let same = neighbours.is_empty() || es.len() == neighbours.len();
     let es = chain(es, tol);
     // Like Sculta, no edge is cut wider than half of any other sharp edge leaving its
     // ends; a wider chamfer would run past the neighbouring edge and eat the part.
@@ -343,7 +337,8 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     // neighbour lying in one of the edge's two faces narrows the cut on that face only,
     // to half of how far the neighbour reaches from the edge, so one short edge (say a
     // small chamfer) does not narrow the whole bevel.
-    let sharp = chain(select_edges(m, "sharp"), tol);
+    let neighbours = if same { Vec::new() } else { chain(neighbours, tol) };
+    let sharp = if same { &es } else { &neighbours };
     let convex = !es.is_empty() && is_convex_solid(m);
     // On a smooth convex prism (a cylinder), whichever way it lies, all sharp edges are on its
     // rims, and take the rule for rims. One of the faces at the first edge is a cap.
@@ -378,7 +373,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     let plane_tol = if convex { tol } else { pad };
     let mut ws: Vec<(Real, Real)> = room(es.len());
     let (z0, z1) = reach(&m.verts, ax);
-    let at = ends(&sharp);
+    let at = ends(sharp);
     let mut by = Vec::new();
     for (pa, pb, n1, n2) in &es {
         meeting(&at, *pa, *pb, tol, &mut by);
@@ -430,7 +425,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
         }
         ws.put((w1, w2));
     }
-    discard(sharp);
+    discard(neighbours);
     discard(at);
     discard(by);
     if convex {
@@ -555,7 +550,6 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
     // A concave edge has solid just beside it on face 1's outside; like Sculta, it is
     // filled in rather than cut.
     let mut fills: Vec<bool> = room(n);
-    let hollow = select_edges(m, "concave");
     let mut k = 0;
     while k < n {
         let (pa, pb, n1, n2) = (*es.at(k));
@@ -630,7 +624,7 @@ pub fn bevel(m: &Mesh, sel: &str, w: Real, segs: usize) -> BoxMesh {
             let p = end_of(&es, end);
             let d = p.sub(end_of(&es, end ^ 1)).norm();
             let w = fmin((*ws.at(end / 2)).0, (*ws.at(end / 2)).1);
-            closed || fill || !(hollow.iter().any(|(a, b, _, _)| a.to(p) <= tol || b.to(p) <= tol) && ray.inside(p.add(d.mul(w * 0.5)).sub(n1.add(n2).mul(w * 0.01))))
+            closed || fill || !(hollow.iter().any(|(a, b)| m.verts.at(*a as usize).to(p) <= tol || m.verts.at(*b as usize).to(p) <= tol) && ray.inside(p.add(d.mul(w * 0.5)).sub(n1.add(n2).mul(w * 0.01))))
         };
         let run = (runs((*ch.at(0)) ^ 1), runs((*ch.at(ch.len().minus(1)))));
         if let Some(c) = chain_cutter(&es, &ws, &ch, closed, segs, fill, run) {

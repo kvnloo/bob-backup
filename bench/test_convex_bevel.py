@@ -10,7 +10,7 @@ BOB = os.environ.get("BOB", Path(__file__).resolve().parents[1] / "bazel-bin" / 
 
 
 class ConvexBevelTests(unittest.TestCase):
-    def check_solid(self, expression, bounds, volume):
+    def check_solid(self, expression, bounds, volume, genus=0):
         run = subprocess.run(
             [BOB, "eval", "--full", "-"], input=f"piece = {expression}\n",
             text=True, capture_output=True, check=True,
@@ -20,13 +20,19 @@ class ConvexBevelTests(unittest.TestCase):
         part = result["parts"]["piece"]
         self.assertTrue(part["watertight"])
         self.assertEqual(part["components"], 1)
-        self.assertEqual(part["genus"], 0)
+        self.assertEqual(part["genus"], genus)
         self.assertEqual(part["boundary_edges"], 0)
         self.assertEqual(part["non_manifold_edges"], 0)
         self.assertAlmostEqual(part["volume"], volume, delta=volume * 1e-7)
         for i, radius in enumerate(bounds):
             self.assertAlmostEqual(part["bbox_min"][i], -radius, places=7)
             self.assertAlmostEqual(part["bbox_max"][i], radius, places=7)
+
+    def test_inner_and_outer_corners_of_a_frame(self):
+        frame = "box(4,4,2) | cut(box(2,2,4))"
+        # Four triangular prisms fill the inside corners or trim the outside ones.
+        for edges, volume in [("concave", 24.16), ("vertical", 23.84)]:
+            self.check_solid(f"{frame} | bevel({edges},0.2,segs=1)", (2, 2, 1), volume, genus=1)
 
     def test_many_successive_rim_planes(self):
         self.check_solid("cyl(2,1,segs=96) | bevel(rim,0.1,segs=3)",
