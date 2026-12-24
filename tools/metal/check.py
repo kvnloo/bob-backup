@@ -289,6 +289,20 @@ def main():
             p = parts[name]
             check(p["watertight"] and p["components"] == 1 and p["genus"] == genus, f"#34 {name}: {p}")
         compare(SPHERES, "480x270", 16, repeat=True)
+        # A sky ray must be independent of the camera's absolute position.
+        sky = tmp / "lens_sky.pipe"
+        images = []
+        for x in (0, 2**50):
+            sky.write_text(f"""
+p = box(1, at=(0,-9,0))
+world(physical=1,sun=(-0.4,0.6,0.5))
+camera(({x},-1,0),({x},0,0),aperture=0.25,focus=1)
+render(ground=false,denoise=false,bloom=0,threads=1)
+""")
+            render(sky, "cpu", "17x11", 4)
+            images.append(rgb(tmp / "cpu.png", "17x11"))
+        check(images[0] == images[1] and max(images[0]) > min(images[0]), "lens direction lost at distance")
+
         # 82 spp crosses the 64-sample batch boundary. Denoising must preserve coverage.
         clear = tmp / "transparent.pipe"
         for denoise in ("false", "true"):

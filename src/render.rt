@@ -4801,11 +4801,13 @@ fn sample(c: &Ctx, cam: &Cam, p: &mut Sum, (w, h, x, y): (usize, usize, usize, u
     let py = 1.0 - (y.f64() + rng.f()) / (h.f64()) * 2.0;
     let (mut o, mut d) = cam.ray(px, py, aspect);
     if cam.aperture > rl(0.0) && !cam.ortho {
-        let fp = cam.pos.add(d.mul(cam.focus / d.dot(cam.fwd)));
+        // Keep the focus and lens offsets relative to the camera, even far from the origin.
+        let fp = d.mul(cam.focus / d.dot(cam.fwd));
         let r = cam.aperture * 0.5 * rng.f().sqrt();
         let phi = 2.0 * PI * rng.f();
-        o = cam.pos.add(cam.right.mul(r * phi.cos())).add(cam.up.mul(r * phi.sin()));
-        d = fp.sub(o).norm();
+        let offset = cam.right.mul(r * phi.cos()).add(cam.up.mul(r * phi.sin()));
+        o = cam.pos.add(offset);
+        d = fp.sub(offset).norm();
     }
     let (l, a, n, fur, z) = trace(c, o, d, rng, st);
     if !c.fall.is_empty() {
