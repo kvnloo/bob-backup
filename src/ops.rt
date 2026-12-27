@@ -2,7 +2,7 @@
 
 use crate::conv::{Strict, ToF64, ToI64, ToU32, ToUsize};
 use crate::at::cold::Far;
-use crate::at::{At, AtMut};
+use crate::at::{At, AtMut, Span};
 use crate::csg::*;
 use crate::inset::*;
 use crate::math::*;
@@ -2533,10 +2533,7 @@ pub fn deform_curve(m: &Mesh, path: &Vec<V3>, ax: usize, steps: usize) -> Result
         let u = rel.dot(da) / span_t;
         let (lx, ly) = (if ax == 0 { rel.y } else { rel.x }, if ax == 2 { rel.y } else { rel.z });
         let target = clamp(u, rl(0.0), rl(1.0)) * total;
-        let mut idx = 0;
-        while idx.plus(2) < np && *cum.at(idx.plus(1)) < target {
-            idx = idx.plus(1);
-        }
+        let idx = cum.span(1, np.minus(1)).partition_point(|d| *d < target);
         let seg = fmax((*cum.at(idx.plus(1))) - (*cum.at(idx)), rl(1e-9));
         let frac = clamp((target - (*cum.at(idx))) / seg, rl(0.0), rl(1.0));
         let pp = (*cln.at(idx)).lerp(*cln.at(idx.plus(1)), frac);

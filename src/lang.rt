@@ -1186,8 +1186,13 @@ impl Scene {
     #[inline(never)]
     fn set_part(&mut self, name: &str, m: Shared, placement: Option<Box<GlbPlacement>>) {
         self.used.retain(|u| !is(u, name));
+        self.put_part(name, self.place(name), m, placement);
+    }
+
+    #[inline(never)]
+    fn put_part(&mut self, name: &str, slot: Option<usize>, m: Shared, placement: Option<Box<GlbPlacement>>) {
         renew(&mut self.last, st(name));
-        if let Some(i) = self.place(name) {
+        if let Some(i) = slot {
             replace_by(&mut self.parts.at_mut(i).1, m);
             if let Some(g) = &mut self.glb_instances {
                 *g.placements.at_mut(i) = placement;
@@ -3610,7 +3615,8 @@ impl Interp {
                     (Some(r), Some(s)) if s.iter().all(|s| s.x.min(s.y).min(s.z) > rl(1e-9)) && !(flat && n == 3 && (s.at(0).x != s.at(0).y || s.at(0).y != s.at(0).z)) => (r, s),
                     _ => return Err(m!("inst: rot= and scale= need one value or one for each at= point, scales above 0 (for 3 copies write scale=[(sx, sy, sz)] or [(s, s, s), ...])").fail()),
                 };
-                let base = a.word(99, w!("name"), &a.word(99, w!("_n"), "inst"));
+                let mut base = a.word(99, w!("name"), &a.word(99, w!("_n"), "inst"));
+                base.push('_');
                 if p.smooth == rl(0.0) {
                     p.smooth = self.scene.default_smooth;
                 }
@@ -3628,11 +3634,26 @@ impl Interp {
                 let bake = group.is_some() && sc.iter().any(|s| stretch(*s))
                     && (p.smooth > rl(0.0) || p.faces.iter().any(|f| warped_quad(&p, f) != 0));
                 let source = shared(p);
-                // Without name=, a second call for the same part numbers its copies on from the first's.
+                // Only names of the form base_0, base_1, ... can be replaced.
+                let number = |name: &str| {
+                    if !starts(name, &base) {
+                        return None;
+                    }
+                    let s = name.span(base.len(), name.len());
+                    if starts(s, "+") || s.len() > 1 && starts(s, "0") { None } else { crate::text::parse_usize(s) }
+                };
+                // The first free number is at most the number of parts.
+                let mut slots = filled(self.scene.parts.len().plus(n), None);
+                for (i, (name, _)) in self.scene.parts.iter().enumerate().rev() {
+                    if let Some(k) = number(name).filter(|k| *k < slots.len()) {
+                        *slots.at_mut(k) = Some(i);
+                    }
+                }
                 let mut first = 0usize;
-                while a.get(99, w!("name")).is_none() && self.scene.part(&cat!(base, '_', first)).is_some() {
+                while a.get(99, w!("name")).is_none() && slots.at(first).is_some() {
                     first = first.up();
                 }
+                self.scene.used.retain(|u| !number(u).is_some_and(|k| k >= first && k < first.plus(n)));
                 for i in 0..n {
                     let s = *sc.at(i);
                     let t = Mat::translate(*at.at(i)).mul(&Mat::euler_deg(*rot.at(i))).mul(&Mat::scale(s));
@@ -3641,7 +3662,8 @@ impl Interp {
                     };
                     let mut copy = source.transformed(&t);
                     copy.mat.turn(&Mat::euler_deg(*rot.at(i)));
-                    self.scene.set_part(&cat!(base, '_', first.plus(i)), shared(copy), placement);
+                    let k = first.plus(i);
+                    self.scene.put_part(&cat!(&base, k), *slots.at(k), shared(copy), placement);
                 }
                 self.inst = true;
                 Ok(Value::Num(rl(n.f64())))
@@ -4634,31 +4656,38 @@ pub fn warnings(sc: &Scene, mut out: Vec<String>) -> Vec<String> {
             out.put(cat!(w!("part \""), n, w!("\" is "), bad));
         }
     }
+    let mut shown = Vec::new();
+    for (i, (name, _)) in ps.iter().enumerate() {
+        if sc.shown(name) {
+            shown.put(i);
+            if shown.len() > 8 {
+                return out;
+            }
+        }
+    }
     let (mut near, mut pairs) = (String::new(), 0usize);
-    let few = ps.iter().filter(|p| sc.shown(&p.0)).count() <= 8;
+    let mut boxes = Vec::new();
     let mut tris = Vec::new();
-    while tris.len() < ps.len() {
-        calm();
+    for k in &shown {
+        boxes.put(ps.far(*k).1.bbox());
         tris.push((Vec::new(), Vec::new()));
     }
     let mut i = 0;
-    while few && i < ps.len() {
-        let (na, a) = ps.far(i);
+    while i < shown.len() {
+        let (na, a) = ps.far(*shown.far(i));
+        let (al, ah) = *boxes.far(i);
         let mut j = i.up();
-        while j < ps.len() {
-            let (nb, b) = ps.far(j);
-            let (al, ah) = a.bbox();
-            let (bl, bh) = b.bbox();
+        while j < shown.len() {
+            let (nb, b) = ps.far(*shown.far(j));
+            let (bl, bh) = *boxes.far(j);
             let t = fmin(ah.sub(al).len(), bh.sub(bl).len()) * 0.02;
-            if sc.shown(na)
-                && sc.shown(nb)
-                && boxes_overlap(al, ah, bl, bh, t)
+            if boxes_overlap(al, ah, bl, bh, t)
                 && a.verts.len().times(b.verts.len()) < 1000000
             {
                 // Each part is cut into triangles once.
                 for k in [i, j] {
                     if tris.far(k).0.is_empty() {
-                        renew(tris.at_mut(k), ps.far(k).1.tri_mesh());
+                        renew(tris.at_mut(k), ps.far(*shown.far(k)).1.tri_mesh());
                     }
                 }
                 let d = clearance(tris.far(i), tris.far(j), t, t * 1e-4);
