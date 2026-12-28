@@ -184,6 +184,26 @@ class TestFbx(unittest.TestCase):
         for a, b in [("base", "door"), ("door", "house")]:
             self.assertIn(["OO", nodes[a].args[0], nodes[b].args[0]], doc.links)
 
+    def test_empty_part_name_in_group(self):
+        (self.folder / ".obj").write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n", encoding="utf-8")
+        parts = 'load(".obj", parts=true)\na=box(1)\nb=box(2)\nc=box(3)\n'
+        group = 'group("g", ["", "a", "b", "c"])'
+        glb = self.folder / "result.glb"
+        doc = self.export(parts + group, "--scene", "--out", glb)
+        models = {m.label: m.args[0] for m in doc.get("Model")}
+        self.assertIn(["OO", models[""], models["g"]], doc.links)
+        raw = glb.read_bytes()
+        size, = struct.unpack_from("<I", raw, 12)
+        nodes = json.loads(raw[20:20+size])["nodes"]
+        children = next(n["children"] for n in nodes if n["name"] == "g")
+        self.assertEqual([nodes[i]["name"] for i in children], ["", "a", "b", "c"])
+
+        # An earlier assignment of the unnamed part must leave both exports unchanged.
+        fbx = self.path.read_bytes()
+        self.export(parts + 'group("x", [""])\n' + group, "--scene", "--out", glb)
+        self.assertEqual(glb.read_bytes(), raw)
+        self.assertEqual(self.path.read_bytes(), fbx)
+
     def test_batch_shapes_and_sets(self):
         source = "w=1\nblink=0\nx=box(w,1,1-0.8*blink)"
         self.run_bob(source, "--variant", "w=2", "--variant", "w=3", "--out-dir", ".",

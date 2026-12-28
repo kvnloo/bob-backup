@@ -1307,10 +1307,13 @@ impl<'a> Stage<'a> {
     #[inline(never)]
     fn skies(&mut self) {
         let zero = f32x4::splat(0.0);
-        for k in 0..few(3 * WAYS) {
+        for k in 0..few(WAYS) {
             let z = 1.0 - (rl(k.f()) * 2.0 + 1.0) / 32.0;
             let (x, y) = circle(rl(k.f()) * 0.6180339887 + 0.13, (1.0 - z * z).sqrt());
-            self.dirs.put(if k < WAYS { four(&v3(x, y, z)) } else { zero });
+            self.dirs.put(four(&v3(x, y, z)));
+        }
+        for _ in 0..few(2 * WAYS) {
+            self.dirs.put(zero);
         }
         for i in 0..TABLE {
             let mut sum = zero;
