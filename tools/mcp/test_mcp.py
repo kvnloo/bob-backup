@@ -514,6 +514,13 @@ def test_png_filters():
         header = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
         data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
         check(m.png_read(data)[4] == want, "png: filter %d adds without carry between bytes" % raw[0])
+    # A truncated Up row must fail instead of padding missing bytes with zero.
+    short = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"\2\1\2")) + chunk(b"IEND", b"")
+    try:
+        m.png_read(short)
+        check(False, "png: truncated filter 2 row should raise ValueError")
+    except ValueError:
+        check(True, "png: truncated filter 2 row raises ValueError")
 
 
 def test_preview_edges():

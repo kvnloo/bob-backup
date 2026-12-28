@@ -385,6 +385,8 @@ def png_read(data):
         raise ValueError("unsupported PNG format")
     raw = zlib.decompress(b"".join(idat))
     stride = w * ch
+    if len(raw) < h * (stride + 1):
+        raise ValueError("truncated PNG data")
     low, high = (int.from_bytes(b * stride, "little") for b in (b"\x7f", b"\x80"))
     mask = low + high
     rows, prev = [], bytes(stride)
