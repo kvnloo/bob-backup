@@ -2172,7 +2172,8 @@ impl<'a> Env<'a> {
     fn pdf(&self, d: V3, (fx, fy): (Real, Real)) -> Real {
         let i = fy.to_usize().min(self.h.minus(1)).times(self.w).plus(fx.to_usize().min(self.w.minus(1)));
         let f = (*self.cdf.at(i)) - if i > 0 { (*self.cdf.at(i - 1)) } else { rl(0.0) };
-        f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64() / (2.0 * PI * PI * fmax((1.0 - d.z * d.z).sqrt(), rl(1e-6)))
+        let sin = fmax(1.0 - d.z * d.z, rl(1e-12)).sqrt();
+        f / (*self.cdf.at(self.cdf.len().minus(1))) * (self.cdf.len()).f64() / (2.0 * PI * PI * sin)
     }
 
     #[inline(never)]
@@ -3296,7 +3297,8 @@ fn flake(c: &Ctx, cam: &Cam, i: usize, st: &mut Stack, seed: u64, spp: usize, op
     let mm = r * 1000.0;
     let fall = if a.rain { 9.7 - 9.5 * (-mm * 1.2).exp() } else { 0.55 + 0.35 * mm.sqrt() + 0.5 * own.x };
     let (fwd, metre) = (wide(cam.fwd), real(a.unit));
-    let eye = wide(cam.pos) * metre;
+    let pos = wide(cam.pos);
+    let eye = pos * metre;
     let mid = mad(eye, fwd, block * 0.42);
     let go = wide(a.wind) - wide(v3(rl(0.0), rl(0.0), fall));
     let q = (mad(at * real(block), go, a.t) - mid) * real(1.0 / block);
@@ -3347,7 +3349,12 @@ fn flake(c: &Ctx, cam: &Cam, i: usize, st: &mut Stack, seed: u64, spp: usize, op
     }
     let at = p * real(1.0 / a.unit);
     let far_off = z / a.unit;
-    let (o, d, far_off) = if cam.ortho { (at - fwd * real(far_off), fwd, far_off) } else { (wide(cam.pos), unit(at - wide(cam.pos)), dot(at - wide(cam.pos), at - wide(cam.pos)).sqrt()) };
+    let (o, d, far_off) = if cam.ortho {
+        (at - fwd * real(far_off), fwd, far_off)
+    } else {
+        let off = at - pos;
+        (pos, unit(off), dot(off, off).sqrt())
+    };
     let (o, d) = (thin(o), thin(d));
     f[4] = rad;
     f[5] = edge;

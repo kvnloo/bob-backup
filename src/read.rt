@@ -744,6 +744,7 @@ impl<'a> Model<'a> {
                     if n == 0 {
                         renew(&mut m.mat.name, plain(l.2));
                         m.mat.color = *self.colors.at(k);
+                        break;
                     }
                     n = n.wrapping_sub(1);
                 }

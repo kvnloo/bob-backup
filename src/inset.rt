@@ -257,16 +257,23 @@ fn inset_side(m: &mut Mesh, e: &Vec<Rim>, hs: &Vec<u32>, seen: &mut Vec<bool>, n
         close(m, n);
         free!(rings);
     } else if let Some(caps) = triangulate_loops(rings, n, rl(0.0)) {
-        // With holes: the corners are found again by where they are.
+        // With holes, find corners by position. Keep the first match and hash both zeros alike.
+        let count = m.verts.len().minus(first).max(1);
+        let bucket = |p: V3| (crate::rig::mix(0, p.add(V3::zero())) as usize).modulo(count);
+        let mut by_pos = lists(count);
+        for i in first..m.verts.len() {
+            by_pos.at_mut(bucket(*m.verts.at(i))).put(i.u32());
+        }
         for c in &caps {
             let mut f: Vec<u32> = Vec::new();
             for p in c {
-                let mut i = first;
-                while *m.verts.at(i) != *p { i = i.plus(1); }
-                f.put(i.u32());
+                let ids = by_pos.at(bucket(*p));
+                let Some(i) = ids.iter().find(|i| *m.verts.at(**i as usize) == *p) else { return false };
+                f.put(*i);
             }
             m.faces.put(f);
         }
+        free!(by_pos);
         discard(caps);
     } else {
         ok = false;
