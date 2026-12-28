@@ -628,15 +628,17 @@ impl Piece for Looks {
     }
 }
 
-/// The group part `name` is in, from its last group() ("": none).
-fn group_of<'a>(tags: &'a Vec<(String, String, V3)>, name: &str) -> &'a str {
-    let mut g = "";
-    for (p, h, _) in tags {
-        if is(p, name) {
-            g = h;
-        }
+/// Bucket of a name or material. Compare the full text within the bucket.
+#[inline(never)]
+fn bucket(s: &str, n: usize) -> usize {
+    if n == 1 {
+        return 0;
     }
-    g
+    let mut h = 0usize;
+    for b in s.bytes() {
+        h = (h ^ b as usize).wrapping_mul(16777619);
+    }
+    (h ^ (h >> 32)).modulo(n)
 }
 
 /// The path above group `g` ("a" for "a/b", "" for "a").
@@ -650,19 +652,87 @@ fn parent(g: &str) -> &str {
     g.get(..i.saturating_sub(1)).unwrap_or("")
 }
 
-/// Where group `g` has its origin: the last pivot= given to it or, failing that, to the nearest
-/// group above it.
-#[inline(never)]
-fn origin(tags: &Vec<(String, String, V3)>, g: &str) -> V3 {
-    let (b, mut best) = (g.as_bytes(), (0, V3::zero()));
-    for (p, h, v) in tags {
-        calm();
-        let n = h.len();
-        if p.is_empty() && n >= best.0 && b.get(..n) == Some(h.as_bytes()) && b.get(n).map_or(true, |c| *c == b'/') {
-            best = (n, *v);
+/// Groups in order of first use, parents first. Group zero is the scene itself.
+#[derive(Drop)]
+pub struct Groups<'a> {
+    tags: &'a Vec<(String, String, V3)>,
+    // Assignments by part name, pivots by group path. Later tags take precedence.
+    by_name: Vec<Vec<u32>>,
+    by_path: Vec<Vec<u32>>,
+    // Full path, parent group and world origin.
+    pub paths: Vec<(&'a str, usize, V3)>,
+}
+
+impl<'a> Groups<'a> {
+    pub fn new(tags: &'a Vec<(String, String, V3)>) -> Self {
+        let n = (tags.len() / 4).up();
+        let mut by_name = lists(n);
+        for (i, (p, g, _)) in tags.iter().enumerate() {
+            let k = bucket(p, n);
+            by_name.at_mut(k).put(i.u32());
+            // An empty part name also marks a pivot, looked up by group path.
+            if p.is_empty() {
+                let pivot = bucket(g, n);
+                if pivot != k {
+                    by_name.at_mut(pivot).put(i.u32());
+                }
+            }
         }
+        Self { tags, by_name, by_path: lists(n), paths: one(("", 0, V3::zero())) }
     }
-    best.1
+
+    /// The last pivot= for this group, else the origin it inherits.
+    fn origin(&self, path: &str, k: usize, above: V3) -> V3 {
+        for i in self.by_name.at(k).iter().rev() {
+            let (p, g, v) = self.tags.at(*i as usize);
+            if p.is_empty() && is(g, path) {
+                return *v;
+            }
+        }
+        above
+    }
+
+    /// The last group() of this part. Add just the paths not already seen.
+    fn group_of(&mut self, name: &str) -> usize {
+        if self.tags.is_empty() {
+            return 0;
+        }
+        let mut path = "";
+        for i in self.by_name.at(bucket(name, self.by_name.len())).iter().rev() {
+            let (p, g, _) = self.tags.at(*i as usize);
+            if is(p, name) {
+                path = g;
+                break;
+            }
+        }
+        let mut names = Vec::new();
+        let mut up = 0;
+        while !path.is_empty() {
+            let k = bucket(path, self.by_path.len());
+            if let Some(i) = self.by_path.at(k).iter().find(|i| is(self.paths.at(**i as usize).0, path)) {
+                up = *i as usize;
+                break;
+            }
+            names.put((path, k));
+            path = parent(path);
+        }
+        while let Some((path, k)) = names.pop() {
+            let v = self.origin(path, k, self.paths.at(up).2);
+            let i = self.paths.len();
+            self.by_path.at_mut(k).put(i.u32());
+            self.paths.put((path, up, v));
+            up = i;
+        }
+        up
+    }
+
+    /// Name and translation relative to the parent.
+    pub fn node(&self, i: usize) -> (&str, usize, V3) {
+        let (path, up, v) = *self.paths.at(i);
+        let (above, _, base) = *self.paths.at(up);
+        let short = if above.is_empty() { path } else { path.get(above.len().up()..).unwrap_or("") };
+        (short, up, v.sub(base))
+    }
 }
 
 /// The node origin of `m`: its own pivot, else the scene default, resolved in world space.
@@ -683,10 +753,17 @@ pub fn part_pivot(m: &Mesh, default_mode: u8) -> V3 {
     v3(c.x, c.y, lo.z)
 }
 
+/// Pictures in order of use, indexed by 8 times the texture byte plus its use (or 0..2 for `Merged`).
+#[derive(Drop)]
+struct Pictures {
+    ids: Vec<u32>,
+    index: Vec<usize>,
+}
+
 /// The start of a material, up to the factors: the pictures on the part by its UVs, if they are
 /// `on`. `pics` grows by the ones it doesn't have, each 8 times its number and what for, or by those of
 /// `Merged`, which are 0 to 2 (see `Merged::png`).
-fn sheets(mt: &Material, on: bool, one: bool, pics: &mut Vec<u32>, mat: &mut String) {
+fn sheets(mt: &Material, on: bool, one: bool, pics: &mut Pictures, mat: &mut String) {
     // 8: the colours again, for what shines.
     for k in "8401".bytes() {
         let shine = k & 8 > 0;
@@ -696,12 +773,16 @@ fn sheets(mt: &Material, on: bool, one: bool, pics: &mut Vec<u32>, mat: &mut Str
         }
         let id = if one { if shine { 2 } else { k } } else { (*mt.ti.at(k) as usize).times(8).plus(k) }.u32();
         if on && *mt.ti.at(k) > 0 && (!shine || mt.emissive.max_comp() > rl(0.0)) {
-            let i = pics.iter().position(|p| *p == id).unwrap_or(pics.len());
-            if i == pics.len() {
-                pics.put(id);
+            while pics.index.len() <= id as usize {
+                pics.index.put(usize::MAX);
+            }
+            let i = pics.index.at_mut(id as usize);
+            if *i == usize::MAX {
+                *i = pics.ids.len();
+                pics.ids.put(id);
             }
             let s = if mt.bump > rl(0.0) { mt.bump } else { rl(1.0) };
-            put!(*mat, if k == 4 { "\"normal" } else if shine { "\"emissive" } else if k == 0 { "\"baseColor" } else { "\"metallicRoughness" }, t!("Texture\":{\"index\":"), i, if k == 4 { ",\"scale\":" } else { ",\"texCoord\":" }, Jf(if k == 4 { s } else { rl(0.0) }), w!("},"));
+            put!(*mat, if k == 4 { "\"normal" } else if shine { "\"emissive" } else if k == 0 { "\"baseColor" } else { "\"metallicRoughness" }, t!("Texture\":{\"index\":"), *i, if k == 4 { ",\"scale\":" } else { ",\"texCoord\":" }, Jf(if k == 4 { s } else { rl(0.0) }), w!("},"));
         }
     }
 }
@@ -757,7 +838,7 @@ fn picture(im: &Img, k: u32, bin: &mut Vec<u8>) {
 
 /// The JSON of a material, of `Merged` if `one`; `pics` and `ext_used` take the pictures and extensions it needs.
 #[inline(never)]
-fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Vec<u32>, ext_used: &mut Vec<&'static str>) -> String {
+fn material(mt: &Material, one: bool, scene: Option<&Scene>, pics: &mut Pictures, ext_used: &mut Vec<&'static str>) -> String {
     // Pictures on by UVs go into the file. The boxed ones are named in extras.
     let sheet = !mt.uv().is_empty();
     let mut ext = String::new();
@@ -829,6 +910,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
     let mut materials = String::new();
     // Material JSON, to share one glTF material between equal ones of one name.
     let mut mat_keys: Vec<String> = Vec::new();
+    let mut mat_index = lists((parts.len() / 4).up());
     let mut nodes = String::new();
     let mut node_ids = String::new();
     let mut n_acc = 0;
@@ -846,19 +928,21 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
     let mut known: Vec<&Mesh> = Vec::new();
     let mut kept: Vec<(Vec<u32>, usize)> = Vec::new();
     let mut mi = 0;
-    // A grouped part's node and mesh have their origin at its group's: (group, node).
+    // The children of each group, parts first and then subgroups.
     let none: Vec<(String, String, V3)> = Vec::new();
-    let tags = scene.map_or(&none, |s| &s.tags);
-    let mut grouped: Vec<(&str, usize)> = Vec::new();
+    let mut tree = Groups::new(scene.map_or(&none, |s| &s.tags));
+    let mut kids = one(String::new());
     // Each skeleton once: parts that move alike share it.
     let mut skins: Vec<&Take> = Vec::new();
     // Nodes that move: (node, its origin, that of the node above it, how it moves).
     let mut movers: Vec<Mover> = Vec::new();
     // The pictures in the file (see `sheets`).
-    let mut pics: Vec<u32> = Vec::new();
+    let mut pics = Pictures { ids: Vec::new(), index: Vec::new() };
     if whole.map_or(false, |a| !a.soup.idx.is_empty()) {
         // First, as the clearcoat names it.
-        pics.put(1);
+        pics.index = filled(2, usize::MAX);
+        *pics.index.at_mut(1) = 0;
+        pics.ids.put(1);
     }
     let mut done = false;
     // Metres, which glTF counts in, in one unit of the script.
@@ -883,13 +967,13 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         let mut m = part;
         let mut grp = None;
         if !coat {
-            let g = if take.is_some() { "" } else { group_of(tags, name) };
-            let base_p = origin(tags, g);
+            let g = if take.is_some() { 0 } else { tree.group_of(name) };
+            let base_p = tree.paths.at(g).2;
             let copy = if take.is_some() || path.is_some() || furry(i.up()) { None } else { groups.and_then(|gs| gs.placements.at(pi).as_ref()) };
             let default_mode = scene.map_or(0, |s| s.pivot_default);
             let mut pivot = base_p;
             if copy.is_none() && take.is_none() {
-                if g.is_empty() {
+                if g == 0 {
                     pivot = part_pivot(part, default_mode);
                 } else if part.pivot.is_some() {
                     pivot = part_pivot(part, 0);
@@ -904,10 +988,13 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             if shift.x != rl(0.0) || shift.y != rl(0.0) || shift.z != rl(0.0) {
                 put!(nodes, ",\"translation\":", Yup(shift));
             }
-            if g.is_empty() {
+            if g == 0 {
                 put!(node_ids, Sep, pi);
             } else {
-                grouped.push((g, pi));
+                while kids.len() < tree.paths.len() {
+                    kids.put(String::new());
+                }
+                put!(*kids.at_mut(g), Sep, pi);
             }
             if let Some(copy) = copy {
                 // glTF matrices are column-major. Convert both the input and the
@@ -1027,8 +1114,11 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
         }
         let mat = material(&m.mat, one.is_some(), scene, &mut pics, &mut ext_used);
         // Parts share one glTF material when its name and all its values are equal.
-        let mat_i = mat_keys.iter().position(|k| is(k, &mat)).unwrap_or(mat_keys.len());
+        let k = bucket(&mat, mat_index.len());
+        let seen = mat_index.at_mut(k);
+        let mat_i = seen.iter().find(|i| is(mat_keys.at(**i as usize), &mat)).map_or(mat_keys.len(), |i| *i as usize);
         if mat_i == mat_keys.len() {
+            seen.put(mat_i.u32());
             put!(materials, Sep, mat);
             mat_keys.put(mat);
         }
@@ -1097,47 +1187,27 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
             node_count = node_count.plus(1);
         }
     }
-    // Group nodes after the camera: one per path and each of its parents ("a", "a/b"), parents first.
-    let mut paths: Vec<&str> = Vec::new();
-    for (g, _) in &grouped {
-        calm();
-        let b = g.as_bytes();
-        for i in 1..b.len().plus(1) {
-            calm();
-            let p = g.get(..i).unwrap_or("");
-            if (i == b.len() || b.get(i).copied() == Some(b'/')) && !paths.iter().any(|q| is(q, p)) {
-                paths.put(p);
-            }
+    // Group nodes follow the camera, parents first.
+    for (_, up, _) in tree.paths.iter().skip(1) {
+        if *up == 0 {
+            put!(node_ids, Sep, node_count);
+        } else {
+            put!(*kids.at_mut(*up), Sep, node_count);
         }
+        node_count = node_count.up();
     }
-    for (j, g) in paths.iter().enumerate() {
-        let up = parent(g);
-        let seg = g.get(if up.is_empty() { 0 } else { up.len().plus(1) }..).unwrap_or("");
-        let mut kids = String::new();
-        for (h, n) in &grouped {
-            if is(h, g) {
-                put!(kids, Sep, *n);
-            }
-        }
-        for (i, p) in paths.iter().enumerate() {
-            if is(parent(p), g) {
-                put!(kids, Sep, node_count.plus(i));
-            }
-        }
-        put!(nodes, w!(",{\"name\":"), Quoted(seg, false), ",\"translation\":", Yup(origin(tags, g).sub(origin(tags, up))), ",\"children\":[", kids, w!("]}"));
-        if up.is_empty() {
-            put!(node_ids, Sep, node_count.plus(j));
-        }
-        free!(kids);
+    for j in 1..tree.paths.len() {
+        let (seg, _, by) = tree.node(j);
+        put!(nodes, w!(",{\"name\":"), Quoted(seg, false), ",\"translation\":", Yup(by), ",\"children\":[", kids.at(j), w!("]}"));
     }
-    let rigs = skeletons(&skins, &movers, spans, fps, node_count.plus(paths.len()), &mut n_acc, &mut bin, &mut views, &mut accessors, &mut nodes, &mut node_ids);
+    let rigs = skeletons(&skins, &movers, spans, fps, node_count, &mut n_acc, &mut bin, &mut views, &mut accessors, &mut nodes, &mut node_ids);
     if metres != rl(1.0) && !node_ids.is_empty() {
         // One node above all others: points, pivots, bones and clips stay as the script has them.
         put!(nodes, t!(",{\"name\":\"units\",\"scale\":"), &V3::splat(metres), ",\"children\":[", node_ids, w!("]}"));
         node_ids.clear();
-        put!(node_ids, skins.iter().fold(node_count.plus(paths.len()), |n, t| n.up().plus(t.pose(0).bones.len().times(2))));
+        put!(node_ids, skins.iter().fold(node_count, |n, t| n.up().plus(t.pose(0).bones.len().times(2))));
     }
-    let images = pictures(scene, whole, &pics, n_acc, &mut bin, &mut views);
+    let images = pictures(scene, whole, &pics.ids, n_acc, &mut bin, &mut views);
     while bin.len() % 4 != 0 {
         bin.put(0);
     }
@@ -1172,8 +1242,7 @@ pub fn glb(parts: &Vec<(&str, &Mesh)>, whole: Option<&Merged>, scene: Option<&Sc
     free!(ext_list);
     discard(emitted);
     discard(images);
-    free!(pics, skins, node_ids, nodes, lights_json, known, ext_used, materials, views, accessors, meshes);
-    free!(paths);
+    free!(kids, skins, node_ids, nodes, lights_json, known, ext_used, materials, views, accessors, meshes);
     glb_container(json.into_bytes(), bin)
 }
 

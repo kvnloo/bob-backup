@@ -58,13 +58,14 @@ fn fbx_wanted(o: &Opts, path: &str) -> bool {
 /// Only decode maps needed by the selected FBX models. A missing environment
 /// should not prevent a mesh export. The same file can be a colour and a data map.
 #[unconfined]
-fn fbx_images(sc: &Scene, chosen: &Vec<usize>) -> Result<Vec<(u8, bool, Img)>, Fail> {
-    let mut images: Vec<(u8, bool, Img)> = Vec::new();
+fn fbx_images(sc: &Scene, chosen: &Vec<usize>) -> Result<crate::fbx::Images, Fail> {
+    let mut images = crate::fbx::Images { maps: Vec::new(), index: filled(256, [usize::MAX; 2]) };
     for j in chosen {
         let mt = &sc.parts.at(*j).1.mat;
         for (i, ti) in mt.ti.iter().enumerate() {
             let color = i == 0;
-            if *ti == 0 || images.iter().any(|entry| entry.0 == *ti && entry.1 == color) {
+            let slot = images.index.at_mut(*ti as usize).at_mut(color as usize);
+            if *ti == 0 || *slot != usize::MAX {
                 continue;
             }
             let path = sc.tex.at((*ti as usize).minus(1));
@@ -73,7 +74,8 @@ fn fbx_images(sc: &Scene, chosen: &Vec<usize>) -> Result<Vec<(u8, bool, Img)>, F
             if !(if bytes.starts_with(b"\x89PNG") { decode_png(&bytes, color, &mut im) } else { decode_hdr(&bytes, &mut im) }) {
                 return Err(fail(cat!("FBX: expected a PNG or Radiance HDR image: ", path)));
             }
-            images.put((*ti, color, im));
+            *slot = images.maps.len();
+            images.maps.put(im);
         }
     }
     Ok(images)

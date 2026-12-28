@@ -10,7 +10,7 @@ use crate::lang::*;
 use crate::math::*;
 use crate::mesh::*;
 use crate::rig::Quat;
-use crate::text::{is, st, Piece};
+use crate::text::Piece;
 
 fn layer(f: &mut File, kind: &str, name: &str, mapping: &str, reference: &str) -> usize {
     let a = f.begin(kind);
@@ -204,7 +204,14 @@ fn texture(f: &mut File, im: &Img, color: bool) -> u64 {
     id
 }
 
-fn material(f: &mut File, node: u64, name: &str, m: &Material, images: &Vec<(u8, bool, Img)>, textures: &mut Vec<(u8, bool, u64)>) -> u64 {
+/// Maps in load order, indexed by texture byte and whether the map is in colour.
+#[derive(Drop)]
+pub struct Images {
+    pub maps: Vec<Img>,
+    pub index: Vec<[usize; 2]>,
+}
+
+fn material(f: &mut File, node: u64, name: &str, m: &Material, images: &Images, textures: &mut Vec<u64>) -> u64 {
     let id = f.reserve();
     let a = f.object("Material", id, if m.name.is_empty() { name } else { &m.name }, "");
     f.integer("Version", 102);
@@ -241,45 +248,17 @@ fn material(f: &mut File, node: u64, name: &str, m: &Material, images: &Vec<(u8,
             continue;
         }
         let color = i == 0;
-        let tex = match textures.iter().find(|t| t.0 == ti && t.1 == color) {
-            Some(t) => t.2,
-            None => {
-                let im = images.iter().find(|t| t.0 == ti && t.1 == color).expect("the selected map is loaded");
-                let key = texture(f, &im.2, color);
-                textures.put((ti, color, key));
-                key
-            }
-        };
-        f.link(tex, id, *prop);
+        let j = *images.index.at(ti as usize).at(color as usize);
+        let tex = textures.at_mut(j);
+        if *tex == 0 {
+            *tex = texture(f, images.maps.at(j), color);
+        }
+        f.link(*tex, id, *prop);
         if color && m.emissive.max_comp() > rl(0.0) {
-            f.link(tex, id, "EmissiveColor");
+            f.link(*tex, id, "EmissiveColor");
         }
     }
     id
-}
-
-fn group(f: &mut File, sc: &Scene, groups: &mut Vec<(String, u64)>, g: &str, cm: Real) -> u64 {
-    let mut names = Vec::new();
-    let mut path = g;
-    let mut parent = 0;
-    while !path.is_empty() {
-        if let Some((_, id)) = groups.iter().find(|p| is(&p.0, path)) {
-            parent = *id;
-            break;
-        }
-        names.put(path);
-        path = export::parent(path);
-    }
-    while let Some(path) = names.pop() {
-        let above = export::parent(path);
-        let by = export::origin(&sc.tags, path).sub(export::origin(&sc.tags, above));
-        let id = f.reserve();
-        let short = if above.is_empty() { path } else { path.get(above.len().up()..).unwrap_or(path) };
-        model(f, id, short, "Null", parent, position(by), cm);
-        groups.put((st(path), id));
-        parent = id;
-    }
-    parent
 }
 
 fn basis(x: V3, y: V3, z: V3) -> Quat {
@@ -462,15 +441,16 @@ fn light(f: &mut File, l: &Light, i: usize, cm: Real, lamp: &Lamp, spans: &mut V
     attribute(f, attr, "Color", "", &lamp.color, spans, layers, fps);
 }
 
-pub fn write(parts: &Vec<(&str, &Mesh)>, sc: &Scene, takes: &Vec<Take>, spans: &mut Vec<Clip>, rec: &Recording, fps: usize, images: &Vec<(u8, bool, Img)>) -> Result<Vec<u8>, String> {
+pub fn write(parts: &Vec<(&str, &Mesh)>, sc: &Scene, takes: &Vec<Take>, spans: &mut Vec<Clip>, rec: &Recording, fps: usize, images: &Images) -> Result<Vec<u8>, String> {
     let tracks = &rec.shapes;
     let cm = export::unit_mm(&sc.units) / 10.0;
     let mut f = File::new(fps, spans.iter().map(|s| s.n).max().unwrap_or(1).minus(1));
     let layers = layers(&mut f, spans, fps);
     let instances = sc.glb_instances.as_ref();
     let mut shared: Vec<Option<(u64, u64)>> = filled(instances.map_or(0, |v| v.groups), None);
-    let mut groups = Vec::new();
-    let mut textures = Vec::new();
+    let mut tree = export::Groups::new(&sc.tags);
+    let mut groups = one(0);
+    let mut textures = filled(images.maps.len(), 0);
     let mut rigs = Vec::new();
     let mut joints = Vec::new();
     // The parts of the scene so far, and the name of the last: the strands of fur between them are none.
@@ -490,10 +470,16 @@ pub fn write(parts: &Vec<(&str, &Mesh)>, sc: &Scene, takes: &Vec<Take>, spans: &
             instances.and_then(|v| v.placements.at(n_own.minus(1)).as_ref())
         };
         let mesh = if bound { &*t.rest } else { copy.map_or(*part, |c| &**c.source) };
-        let g = if bound { "" } else { export::group_of(&sc.tags, whose) };
-        let parent = group(&mut f, sc, &mut groups, g, cm);
-        let above = export::origin(&sc.tags, g);
-        let pivot = if bound { V3::zero() } else if copy.is_some() || g.is_empty() || mesh.pivot.is_some() {
+        let g = if bound { 0 } else { tree.group_of(whose) };
+        while groups.len() < tree.paths.len() {
+            let (short, up, by) = tree.node(groups.len());
+            let id = f.reserve();
+            model(&mut f, id, short, "Null", *groups.at(up), position(by), cm);
+            groups.put(id);
+        }
+        let parent = *groups.at(g);
+        let above = tree.paths.at(g).2;
+        let pivot = if bound { V3::zero() } else if copy.is_some() || g == 0 || mesh.pivot.is_some() {
             export::part_pivot(mesh, sc.pivot_default)
         } else { above };
         let id = f.reserve();
@@ -521,7 +507,8 @@ pub fn write(parts: &Vec<(&str, &Mesh)>, sc: &Scene, takes: &Vec<Take>, spans: &
         // Bob's box projection uses the image width as one tile on either axis.
         // Prefer the colour map for the aspect if the maps disagree.
         let ti = mesh.mat.ti.iter().find(|ti| **ti != 0).copied().unwrap_or(0);
-        let aspect = images.iter().find(|entry| entry.0 == ti).map_or(rl(1.0), |entry| rl(entry.2.w.f64()) / entry.2.h.max(1).f64());
+        let [data, color] = *images.index.at(ti as usize);
+        let aspect = images.maps.get(data.min(color)).map_or(rl(1.0), |im| rl(im.w.f64()) / im.h.max(1).f64());
         let fans = geometry(&mut f, geo, name, mesh, pivot, cm, aspect);
         f.link(geo, id, "");
         let mat = material(&mut f, id, name, &mesh.mat, images, &mut textures);
